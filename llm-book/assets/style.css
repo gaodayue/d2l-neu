@@ -488,11 +488,10 @@ a:hover { text-decoration: underline; }
   box-shadow: var(--shadow-sm);
 }
 .callout-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 14px;
+  display: block;
+  font-size: 14.5px;
   font-weight: 700;
+  line-height: 1.55;
   letter-spacing: 0.01em;
   margin-bottom: 8px;
   color: var(--accent);
@@ -806,20 +805,26 @@ a:hover { text-decoration: underline; }
   overflow: hidden;
 }
 .quiz-item summary {
-  padding: 13px 18px;
+  position: relative;
+  display: block;
+  padding: 14px 96px 14px 18px;
   font-weight: 650;
   font-size: 15px;
+  line-height: 1.65;
   cursor: pointer;
   list-style: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
   color: var(--ink);
+  transition: background-color 0.14s ease;
+}
+.quiz-item summary:hover {
+  background: var(--bg-subtle);
 }
 .quiz-item summary::-webkit-details-marker { display: none; }
 .quiz-item summary::after {
   content: "查看解析 ▾";
+  position: absolute;
+  right: 18px;
+  top: 15px;
   font-size: 12px;
   font-weight: 600;
   color: var(--accent);
