@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 8 章 · 预训练工程、混合精度与 Scaling Laws · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch08.js"></script>
+</head>
+<body data-chapter="ch08">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">面向系统工程师的 LLM 原理与实践</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part III · 硬件性能与规模化训练 · 第 8 章</div>
+          <h1>预训练工程、混合精度与 Scaling Laws</h1>
+          <p class="chapter-lead">
+            把 Mini-GPT 放大到 7B 甚至 70B、在万亿（Trillion）级 Token 上连续烧掉几千张 GPU 的时候，决定成败的早已不是注意力公式本身，而是四笔硬核的<strong>系统工程账本</strong>：
+            如何从 PB 级脏网页里线性时间去重并零浪费塞满上下文窗口？如何在不丢精度的前提下用 BF16 吃满 Tensor Core？如何在显存爆炸前用重算（Checkpointing）换空间？以及老板批给你 10,000 张 H100 卡天预算时，模型到底该建多大、喂多少数据？
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 45 分钟</span>
+            <span class="meta-pill">🐍 <code>code/ch08_pretraining_tricks.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式规划计算器</span>
+          </div>
+        </header>
+
+        <h2 id="data-dedup-packing">1. 数据流水线：MinHash LSH 去重与 Document Packing</h2>
+        <p>
+          如果把 Common Crawl 网页爬虫数据直接喂给 LLM，高达 30%–50% 的语料是重复或近似重复的（广告模板、网站页脚、镜像站、略改几字的洗稿）。
+          重复数据不仅白烧算力，还会诱发<strong>双倍灾难</strong>：模型背诵高频重复段落导致验证集 Loss 飙升，甚至在推理时把隐私与版权原文逐字复读出来。
+        </p>
+
+        <h3>用 MinHash LSH 把 $O(N^2)$ 近似去重降成 $O(N)$</h3>
+        <p>
+          精确去重只需对每篇文档算一次 SHA-256 哈希表，但只要两篇网页差了一个时间戳或广告横幅，SHA-256 就会完全不同。我们需要按集合重合度——<strong>Jaccard 相似度</strong>去抓近似重复：
+          先把每篇文档切分成长度为 $k$ 的连续词组集合（$k$-shingles，例如 3-gram 或 5-gram），两篇文档的相似度定义为 $s = |A \cap B| / |A \cup B|$。
+          但面对 $N = 10^{10}$ 篇文档，两两比对需要 $10^{20}$ 次运算，绝无可能。系统工程师的经典武器是 <strong>MinHash + 局部敏感哈希（LSH）</strong>：
+        </p>
+        <ol>
+          <li><strong>MinHash 签名压缩</strong>：用 $m$ 个独立通用哈希函数 $h_i(x) = (a_i x + b_i) \bmod P$（如 $m = 100$），对文档集合 $A$ 取每个哈希的最小值 $g_i(A) = \min_{x \in A} h_i(x)$。数学上可以严格证明：两篇文档在同一槽位撞出相同最小值的概率<strong>精确等于它们的 Jaccard 相似度</strong>，即 $\Pr[g_i(A) = g_i(B)] = s$。</li>
+          <li><strong>LSH Banding（分带分桶）</strong>：将长度为 $m = b \times r$ 的签名切成 $b$ 个 Band，每个 Band 包含 $r$ 行（例如 $b = 20, r = 5$）。对每个 Band 的 $r$ 个整数拼成 Key 丢进哈希表——只要两篇文档在<strong>任意 1 个 Band</strong> 内全部 $r$ 行一致，就被召回为候选重复对。</li>
+        </ol>
+        <p>
+          两篇真实相似度为 $s$ 的文档被 LSH 命中的概率呈现陡峭的 S 型阶跃曲线：
+        </p>
+        $$P_{\text{hit}}(s) \;=\; 1 - \bigl(1 - s^r\bigr)^b, \qquad \text{跃变拐点 } t \;\approx\; \left(\frac{1}{b}\right)^{1/r}$$
+        <p>
+          代入 $b = 20, r = 5$，拐点 $t \approx (1/20)^{1/5} = 0.549$：相似度 $s = 0.2$ 的无关文档碰撞概率仅 $0.6\%$，而相似度 $s = 0.8$ 的近似重复文档召回概率高达 $99.9\%$，且全流程只需单趟扫描 $O(N \cdot b)$！
+        </p>
+
+        <h3>Document Packing 与块对角文档掩码</h3>
+        <p>
+          清洗完的文档长度参差不齐（有的 120 Token，有的 10,000 Token）。如果像传统 NLP 那样“每行放 1 篇文档，短的补 <code>&lt;PAD&gt;</code> 到固定上下文窗口 $T = 4096$”，往往有超过 50% 的 GPU 算力都在对着无意义的 <code>&lt;PAD&gt;</code> 空算！
+        </p>
+        <p>
+          现代 LLM 预训练一律采用 <strong>Document Packing（文档拼接打包）</strong>：将多篇短文档用 <code>&lt;EOS&gt;</code> 分隔首尾相连，无缝填满长度为 $T$ 的定长窗口，实现 <strong>100% 有效 Token 利用率</strong>。
+        </p>
+
+        <div class="callout warning">
+          <div class="callout-title">⚠ 隐蔽陷阱：Packing 必须配合块对角文档掩码（Document Mask）</div>
+          <p>
+            如果只把“养蜂指南”和“税法条款”拼进同一个窗口却沿用普通下三角因果掩码，后一篇文档的每个 Token 在 Self-Attention 时都能“偷看”前一篇毫不相干的文档，而且 RoPE 位置编号也会延续前文。
+            虽然在线推理时文档是独立输入的，但训练时的跨文档污染会导致模型长上下文注意力退化。工业界标准做法是维护一个整数数组 <code>doc_ids</code>，构造<strong>块对角因果掩码</strong>：
+            $$\text{Allow}(q, k) \;=\; (k \le q) \;\land\; (\text{doc\_id}[q] = \text{doc\_id}[k])$$
+            并在每篇文档起点重置 RoPE 位置索引（FlashAttention 通过 <code>varlen / cu_seqlens</code> 接口原生支持零开销隔离）。
+          </p>
+        </div>
+
+        <h2 id="mixed-precision">2. 混合精度训练：为什么是 BF16 + FP32 Master Weights？</h2>
+        <p>
+          在第 1 章我们拆解过 IEEE 浮点位布局。到了大规模预训练阶段，纯 FP32 训练面临双重浪费：Tensor Core 的 BF16 算力是 FP32 的 <strong>4×–16×</strong>（H100 上 BF16 为 989 TF，FP32 仅 67 TF），且 FP32 激活占用的显存与带宽直接翻倍。
+          那么为什么不干脆把整个训练全换成 16-bit？系统工程师只要看一眼位宽分布就秒懂：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>格式</th>
+                <th>符号 / 指数 / 尾数</th>
+                <th>最大可表示数（动态范围）</th>
+                <th>机器精度 $\epsilon$</th>
+                <th>预训练工程表现</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>FP32</strong></td>
+                <td>1 / 8 / 23</td>
+                <td>$\sim 3.4 \times 10^{38}$</td>
+                <td>$1.19 \times 10^{-7}$</td>
+                <td>数值最稳，但慢且占显存（用作 Master Weight 与优化器）</td>
+              </tr>
+              <tr>
+                <td><strong>FP16</strong></td>
+                <td>1 / 5 / 10</td>
+                <td>$65{,}504$</td>
+                <td>$9.77 \times 10^{-4}$</td>
+                <td>极易溢出成 <code>NaN</code> 或梯度下溢归零，必须配动态 Loss Scaling</td>
+              </tr>
+              <tr>
+                <td><strong>BF16</strong></td>
+                <td>1 / 8 / 7</td>
+                <td>$\sim 3.4 \times 10^{38}$</td>
+                <td>$7.81 \times 10^{-3}$</td>
+                <td><strong>与 FP32 相同指数位！</strong>无需 Loss Scaling，现代 LLM 预训练绝对主流</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          BF16 的精妙在于<strong>舍尾数保指数</strong>：7 位尾数对矩阵乘前向和梯度方向绰绰有余，而 8 位指数彻底消除了 FP16 动辄梯度溢出成 <code>Inf/NaN</code> 的噩梦。
+          但 7 位尾数（精度步长约 $2^{-7} \approx 0.0078$）留了一个致命死穴——<strong>权重更新吞噬（Swamping）</strong>：
+        </p>
+        <p>
+          假设当前权重 $w = 1.0$，学习率 $\eta = 10^{-4}$，梯度 $g = 1.0$，则单步更新量 $\Delta w = -10^{-4}$。在 BF16 里，紧邻 $1.0$ 的下一个可表示浮点数是 $1.0 - 2^{-8} = 0.99609$，步距高达 $0.0039$！
+          结果 $1.0 - 0.0001$ 在 BF16 四舍五入后<strong>纹丝不动仍是 $1.0$</strong>——整步训练白干！
+        </p>
+
+        <div class="callout insight">
+          <div class="callout-title">💡 混合精度黄金配方与“每参数 16 字节”铁律</div>
+          <p>
+            为了同时拿到 BF16 的极速算力与 FP32 的微小更新累加精度，现代预训练采用<strong>Mixed Precision（混合精度）</strong>：
+            <br>• <strong>前向 &amp; 反向 GEMM</strong>：把权重转为 <strong>BF16（2 B/param）</strong> 计算，梯度也用 <strong>BF16（2 B/param）</strong> 存储和通信（Softmax/Norm/Loss 内部自动升回 FP32）。
+            <br>• <strong>优化器更新</strong>：永久保留一份 <strong>FP32 Master Weights（4 B/param）</strong> 以及 AdamW 的一阶/二阶动量 <strong>FP32 $m, v$（各 4 B/param）</strong>，每步在 FP32 上精确累加更新后，再向下截断一份 BF16 副本供下一步前向使用。
+          </p>
+          <p>
+            把这四项加起来，便得到 LLM 系统领域最核心的静态显存公式：
+            $$M_{\text{static}} \;=\; (\underbrace{2}_{\text{BF16 } W} + \underbrace{2}_{\text{BF16 } G} + \underbrace{4}_{\text{FP32 Master}} + \underbrace{4 + 4}_{\text{FP32 } m, v}) \cdot N \;=\; \mathbf{16\,N\;\text{Bytes}}$$
+            一个经常坑到新手的事实：<strong>BF16 混合精度并不会减少静态状态总显存（纯 FP32 也是 $4+4+8 = 16N$ 字节）！</strong>它真正减半的是<strong>中间激活显存与访存带宽</strong>，同时把 Tensor Core 吞吐拉高数倍。
+          </p>
+        </div>
+
+        <h2 id="activation-checkpointing">3. 显存墙与 Activation Checkpointing：用 33% 算力换 10× 显存</h2>
+        <p>
+          静态模型态 $16N$ 只是显存账本的一半。回顾第 2 章的 Autograd 机制：为了在反向传播时计算每层矩阵乘和非线性激活的导数，框架必须把前向过程中每一层的中间输出（Activations）全部留在显存里。
+          哪怕启用了 FlashAttention（不再保存 $O(T^2)$ 注意力矩阵），对 $L$ 层、Micro-Batch 大小 $B$、序列长度 $T$、隐藏维度 $D$ 的 Transformer，每层仍需缓存 Norm、QKV 输入、MLP 门控/上投影等约 11 份 $[B, T, D]$ 尺度的张量，即每层约 $22 B T D$ 字节（BF16）：
+        </p>
+        $$M_{\text{act}} \;\approx\; 22 \cdot L \cdot B \cdot T \cdot D \;\text{Bytes (BF16)}$$
+        <p>
+          一旦把上下文拉长到 $T = 8192$ 或调大 Batch Size，激活显存会瞬间膨胀到几十甚至上百 GB，直接击穿单卡 80 GB 显存！
+        </p>
+        <p>
+          解法与数据库/编译器中的 <strong>Rematerialization（按需重算）</strong>完全同构——<strong>Activation Checkpointing（梯度检查点）</strong>：
+          前向传播时，只在每个 Transformer Block 的<strong>入口边界</strong>保存 1 份输入张量 $x^{(l)}$（体积 $2 B T D$ 字节），块内部所有中间激活<strong>算完立刻丢弃</strong>！等到反向传播退回到第 $l$ 层时，用保存的 $x^{(l)}$ 临时再跑一遍该层的前向，现场再生中间激活并立刻算完反向释放。
+        </p>
+        <ul>
+          <li><strong>显存收益</strong>：从 $L$ 层全部中间激活骤降为“$L$ 份边界输入 + 1 层工作缓冲区”，实际激活显存直降 <strong>$5\times$–$12\times$</strong>！</li>
+          <li><strong>算力代价</strong>：整个训练步原本包含 1 次前向（$2ND$）+ 1 次反向（$4ND$）= $6ND$ FLOPs；全层 Checkpointing 多跑 1 次前向（$+2ND$），总算力变为 $8ND$——<strong>仅付出约 33% 的额外计算时间，就能把激活显存压低一个数量级</strong>（而且换来的显存空间往往能塞进更大的 Batch Size，反而提升整体硬件利用率！）。</li>
+        </ul>
+
+        <!-- Interactive Viz 8A: Memory Breakdown Calculator -->
+        <div class="viz-card" id="viz-mem">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 8A</span>
+              <h3 class="viz-title">训练显存拆解与 Activation Checkpointing 计算器</h3>
+            </div>
+            <p class="viz-subtitle">切换 1B / 7B / 70B 模型并开关 BF16 与 Checkpointing，直观对照 80 GB H100 单卡红线，看清为什么 70B 必须跨卡分布式训练。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label>模型规模</label>
+              <div class="viz-btn-group" id="mem-presets">
+                <button class="viz-btn" data-preset="1b" type="button">1B</button>
+                <button class="viz-btn active" data-preset="7b" type="button">7B</button>
+                <button class="viz-btn" data-preset="70b" type="button">70B</button>
+              </div>
+            </div>
+            <div class="viz-control">
+              <label for="mem-batch">Micro-Batch $B$</label>
+              <input id="mem-batch" type="range" min="1" max="16" step="1" value="4">
+              <span class="viz-val" id="mem-batch-val">4</span>
+            </div>
+            <div class="viz-control">
+              <label for="mem-seq">Seq Len $T$</label>
+              <input id="mem-seq" type="range" min="512" max="8192" step="512" value="2048">
+              <span class="viz-val" id="mem-seq-val">2048</span>
+            </div>
+            <label class="viz-control" style="cursor:pointer;">
+              <input id="mem-bf16" type="checkbox" checked>
+              <span>BF16 混合精度</span>
+            </label>
+            <label class="viz-control" style="cursor:pointer;">
+              <input id="mem-ckpt" type="checkbox">
+              <span>Activation Checkpointing</span>
+            </label>
+          </div>
+          <div class="viz-stage">
+            <canvas id="mem-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">单卡总显存需求</div>
+              <div class="viz-metric-value coral" id="mem-m-total">135.6 GB</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">静态状态 (W+G+Opt)</div>
+              <div class="viz-metric-value" id="mem-m-static">112.0 GB</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">中间激活 Activations</div>
+              <div class="viz-metric-value accent" id="mem-m-act">23.6 GB</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">单卡 H100 (80GB) 诊断</div>
+              <div class="viz-metric-value coral" id="mem-m-gpus">OOM · 至少 2× H100</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="scaling-laws">4. Chinchilla Scaling Laws：算力预算的最优分配与推理反推</h2>
+        <p>
+          现在假设公司批了固定的训练算力预算 $C$（单位：FLOPs）。第 6 章我们已经推导出，每训练 1 个 Token 经过每个参数需要约 6 次浮点运算（前向 2 FLOPs + 反向 4 FLOPs），因此总训练算力、模型参数量 $N$ 和训练 Token 总数 $D$ 满足极简守恒式：
+        </p>
+        $$C \;\approx\; 6 N D$$
+        <p>
+          这就引出了一个价值数千万美元的架构决策：在 $C$ 锁死的前提下，应该训练一个<strong>超大参数量但只喂少量数据的模型</strong>，还是训练一个<strong>小巧但喂饱海量数据的模型</strong>？
+        </p>
+        <p>
+          DeepMind 的 Chinchilla 论文（Hoffmann et al., 2022）及后续精确重拟合（Besiroglu et al., 2024）通过数百组不同规模的预训练实验发现，大语言模型的验证集交叉熵 Loss 服从极其平滑的幂律（Power Law）：
+        </p>
+        $$L(N, D) \;=\; E \;+\; \frac{A}{N^\alpha} \;+\; \frac{B}{D^\beta}$$
+        <p>
+          其中 $E \approx 1.82$ 代表自然语言不可约的固有熵下限，第二项 $A / N^\alpha$ 代表模型容量不足的误差，第三项 $B / D^\beta$ 代表数据见得不够多的统计误差（Besiroglu et al., 2024 修正拟合常数为 $E = 1.82, A = 482.0, B = 2085.4, \alpha = 0.348, \beta = 0.366$）。
+        </p>
+        <p>
+          利用拉格朗日乘子法在约束 $6 N D = C$ 下求极小值，立得闭式最优分配解：
+        </p>
+        $$N^*(C) \;=\; G \left(\frac{C}{6}\right)^{\frac{\beta}{\alpha + \beta}}, \qquad D^*(C) \;=\; \frac{C}{6 N^*(C)}, \qquad G = \left(\frac{\alpha A}{\beta B}\right)^{\frac{1}{\alpha + \beta}}$$
+        <p>
+          由于 $\alpha \approx \beta \approx 0.35$，指数 $\frac{\beta}{\alpha + \beta} \approx 0.51$，这意味着<strong>当预算 $C$ 扩大 $100\times$ 时，模型参数量 $N^*$ 与数据量 $D^*$ 应当几乎等比例各扩大 $10\times$</strong>，且在广大工程尺度上最优数据参数比稳定在黄金经验值：
+        </p>
+        $$\frac{D^*}{N^*} \;\approx\; 20\;\text{Tokens / Parameter} \qquad (\text{Chinchilla 最优法则})$$
+
+        <div class="callout systems">
+          <div class="callout-title">🔧 为什么 Llama-3-8B 要反其道而行之，喂 15T Token（$D/N \approx 1875$）？</div>
+          <p>
+            Chinchilla 法则优化的是<strong>“只考虑一次性训练成本”</strong>时的最低 Loss。但在真实生产系统里，一个开源或在线模型训练只跑一次，<strong>推理却要服务数十亿次请求</strong>——而推理的显存占用、延迟和算力成本几乎与参数量 $N$ 成正比！
+          </p>
+          <p>
+            观察下方交互图中的 U 型等算力曲线：<strong>曲线在极小值左侧相当平缓</strong>。如果我们把参数量 $N$ 故意缩小到 $N^*$ 的 $1/3$（比如把 55B 压成 17B），把省下来的训练算力全部砸给更多数据（$D \approx 200N$），最终 Loss 仅仅微增约 <strong>0.015</strong>，却换来了<strong>线上推理成本永久降低 3.3 倍</strong>！
+            这就是 Llama-3（8B 喂 15T Token）、Qwen3 等现代模型刻意大幅<strong>过训（Over-training）</strong>的核心经济学逻辑。
+          </p>
+        </div>
+
+        <!-- Interactive Viz 8B: Chinchilla Scaling Laws Budget Planner -->
+        <div class="viz-card" id="viz-scaling">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 8B</span>
+              <h3 class="viz-title">Chinchilla Scaling Laws 算力预算规划器</h3>
+            </div>
+            <p class="viz-subtitle">设定 H100 集群训练预算（按 40% MFU 折算），拖动模型参数量 $N$ 或点击预设，权衡训练 Loss 与线上推理成本。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label for="sc-days">训练预算 (H100 卡天)</label>
+              <input id="sc-days" type="range" min="100" max="500" step="5" value="300">
+              <span class="viz-val" id="sc-days-val" style="min-width:68px;">1.0k 卡天</span>
+            </div>
+            <div class="viz-control">
+              <label for="sc-n">模型参数量 $N$</label>
+              <input id="sc-n" type="range" min="-52" max="248" step="2" value="123">
+              <span class="viz-val" id="sc-n-val" style="min-width:52px;">17.0B</span>
+            </div>
+            <div class="viz-btn-group">
+              <button class="viz-btn" id="sc-preset-chinchilla" type="button">Chinchilla (20N)</button>
+              <button class="viz-btn" id="sc-preset-llama" type="button">现代过训 (200N)</button>
+              <button class="viz-btn" id="sc-preset-ultra" type="button">极致小模型 (1000N)</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas id="sc-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">Token 预算 D (算力 C)</div>
+              <div class="viz-metric-value accent" id="sc-m-tokens">335.1B (3.4e+22)</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">数据/参数比 D/N</div>
+              <div class="viz-metric-value" id="sc-m-ratio">19.7 tok/p</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">预测 Loss (相对最优 ΔL)</div>
+              <div class="viz-metric-value" id="sc-m-loss">2.0789 (+0.0000)</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">推理成本对比 (N*/N)</div>
+              <div class="viz-metric-value teal" id="sc-m-infer">1.00×</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="hands-on-code">5. 原生 PyTorch 实操：四大预训练工程模块端到端验证</h2>
+        <p>
+          完整脚本 <a href="code/ch08_pretraining_tricks.py"><code>code/ch08_pretraining_tricks.py</code></a> 仅用 Python 标准库与原生 PyTorch，完整演示了：(1) 3-shingle MinHash LSH 近似去重，(2) Document Packing 与块对角掩码的零跨文档泄漏证明，(3) <code>torch.amp.autocast(bfloat16)</code> 与 <code>torch.utils.checkpoint.checkpoint</code> 真实保存张量字节钩子测量，以及 (4) H100 集群 Chinchilla 算力规划表。
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>Python · code/ch08_pretraining_tricks.py（Document Mask、BF16 Autocast 与 Checkpointing 核心节选）</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">import torch
+from torch.utils.checkpoint import checkpoint
+
+def build_doc_causal_mask(doc_ids: torch.Tensor) -&gt; torch.Tensor:
+    """块对角因果掩码：既满足因果顺序 (k &lt;= q)，又严格限制在同一文档内部。"""
+    T = doc_ids.numel()
+    pos = torch.arange(T)
+    causal = pos[None, :] &lt;= pos[:, None]
+    same_doc = doc_ids[:, None] == doc_ids[None, :]
+    return causal &amp; same_doc
+
+def forward_with_amp_and_ckpt(model, x, use_ckpt=True, use_bf16=True):
+    """结合 BF16 autocast 与 Activation Checkpointing，并通过钩子统计真实保存的激活字节数。"""
+    saved_bytes = 0
+    def pack_hook(t):
+        nonlocal saved_bytes
+        saved_bytes += t.numel() * t.element_size()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda t: t):
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=use_bf16):
+            h = x
+            for blk in model:
+                h = checkpoint(blk, h, use_reentrant=False) if use_ckpt else blk(h)
+            loss = h.float().pow(2).mean()
+    loss.backward()
+    return loss.item(), saved_bytes</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · uv run --no-project --python 3.12 --with torch python llm-book/code/ch08_pretraining_tricks.py</span>
+            <pre>=== 1. 3-Shingle MinHash + LSH 近似去重 ===
+参数: num_perm=100, bands b=20, rows r=5, 理论拐点 t=(1/b)^(1/r)=0.549
+LSH 命中候选对: [('doc_A', 'doc_A_exact'), ('doc_A', 'doc_A_near'), ('doc_A_exact', 'doc_A_near')]
+文档对                        | Exact Jaccard | MinHash Est |    P(命中)=1-(1-s^r)^b
+------------------------------------------------------------------------------
+doc_A vs doc_A_exact       |         1.000 |       1.000 |               1.0000
+doc_A vs doc_A_near        |         0.588 |       0.610 |               0.7679
+doc_A vs doc_B             |         0.000 |       0.000 |               0.0000
+doc_B vs doc_C             |         0.000 |       0.000 |               0.0000
+
+=== 2. Document Packing 与块对角文档掩码验证 ===
+Naive Padding: 3 条序列 x 16 = 48 槽位，有效 Token 占比 33.3%
+Packed Window: 1 条序列 x 16 = 16 槽位，有效 Token 占比 100.0% (零 Padding 浪费)
+doc_ids = [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2]
+16x16 Block-Diagonal Causal Mask (Doc0=0..4, Doc1=5..8, Doc2=9..15):
+  q= 0 (d0): 1...............
+  q= 1 (d0): 11..............
+  q= 2 (d0): 111.............
+  q= 3 (d0): 1111............
+  q= 4 (d0): 11111...........
+  q= 5 (d1): .....1..........
+  q= 6 (d1): .....11.........
+  q= 7 (d1): .....111........
+  q= 8 (d1): .....1111.......
+  q= 9 (d2): .........1......
+  q=10 (d2): .........11.....
+  q=11 (d2): .........111....
+  q=12 (d2): .........1111...
+  q=13 (d2): .........11111..
+  q=14 (d2): .........111111.
+  q=15 (d2): .........1111111
+篡改 Doc0 (+100.0) 后 Doc1/Doc2 输出最大偏差 — 有文档掩码: 0.00e+00 | 无文档掩码: 101.46
+
+=== 3. BF16 混合精度与 Activation Checkpointing 验证 ===
+FP32 Master Weight dtype: torch.float32 | autocast GEMM 激活 dtype: torch.bfloat16
+模式                       |     Loss |     保存张量数 |       前向保存激活 | 相对基准
+--------------------------------------------------------------------------
+FP32 (No Ckpt)           |  1.19967 |        67 |   12431.0 KB | 1.00x
+FP32 + Checkpointing     |  1.19967 |         7 |     896.0 KB | 0.07x
+BF16 Mixed Precision     |  1.19964 |        67 |    7439.0 KB | 0.60x
+BF16 + Checkpointing     |  1.19964 |         7 |     896.0 KB | 0.07x
+FP32 Checkpointing 最大梯度误差: 0.00e+00 (数学完全等价)
+BF16 vs FP32 全参数梯度余弦相似度: 0.999974
+
+=== 4. Chinchilla Scaling Laws 算力预算规划器 (H100 BF16 @ 40% MFU) ===
+1 H100-day (40% MFU) = 3.418e+19 FLOPs | 拟合常数: Besiroglu et al. (2024) 重拟合
+  预算 (H100-days) |  C (FLOPs) | N* (Chinchilla) | D* (Tokens) |  D*/N* | L(N*,D*) |      L(过训200N)
+--------------------------------------------------------------------------------------------------
+             100 |   3.42e+21 |         5.22 B |     109.1 B |   20.9 |   2.2104 | 2.2423 ( 1.7B)
+           1,000 |   3.42e+22 |        17.00 B |     335.1 B |   19.7 |   2.0789 | 2.1012 ( 5.3B)
+          10,000 |   3.42e+23 |        55.34 B |    1029.4 B |   18.6 |   1.9917 | 2.0072 (16.9B)
+         100,000 |   3.42e+24 |       180.14 B |    3162.3 B |   17.6 |   1.9338 | 1.9447 (53.4B)
+</pre>
+          </div>
+        </div>
+
+        <p>
+          注意第 2 节的篡改实验：给 Doc 0 强行加上 <code>+100.0</code> 噪声后，启用块对角文档掩码的 Doc 1 和 Doc 2 输出误差严格为 <code>0.00e+00</code>（物理级隔离），而不加文档掩码则被严重污染达 <code>101.46</code>！
+          再看第 3 节：开启 Activation Checkpointing 后，前向挂在计算图里的激活张量从 67 个（12,431 KB）暴跌至 7 个（896 KB，仅占原显存的 <strong>7%</strong>），而反向梯度误差严格为 <code>0.00e+00</code>！
+        </p>
+
+        <h2 id="quiz">6. 本章自检题</h2>
+        <div class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 为什么在 BF16 混合精度训练中，把权重从 FP32 降成 BF16 后，一个 7B 模型的静态训练显存（权重+梯度+AdamW）依然高达 ~112 GB，而不是 56 GB？</summary>
+            <div class="quiz-answer">
+              <p>
+                因为 BF16 仅有 7 位尾数（精度步距约为数值大小的 $0.78\%$），直接用 BF16 累加学习率 $\eta \sim 10^{-4}$ 级别的微小权重更新会被四舍五入彻底“吞噬”。
+                因此混合精度必须保留 <strong>FP32 Master Weights（4 B/param）</strong> 和 <strong>FP32 的 AdamW 一阶/二阶动量 $m, v$（各 4 B/param）</strong>，再加上前向/反向用到的 <strong>BF16 权重副本（2 B）和 BF16 梯度（2 B）</strong>，总计 $2 + 2 + 4 + 4 + 4 = \mathbf{16\text{ Bytes/param}}$。
+                对 7B 模型即 $7 \times 10^9 \times 16 \approx 112\text{ GB}$——已经超过单张 80 GB H100 的显存上限！这也是下一章必须引入 FSDP/ZeRO 与张量并行的直接动因。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2. 在 MinHash LSH 去重中，总签名长度固定为 $m = 100$。如果把方案从 $(b=20, r=5)$ 改成 $(b=50, r=2)$，召回阈值会如何变化？会带来什么系统代价？</summary>
+            <div class="quiz-answer">
+              <p>
+                阈值拐点公式为 $t \approx (1/b)^{1/r}$：
+                $(b=20, r=5)$ 时 $t \approx (1/20)^{1/5} = 0.549$；改为 $(b=50, r=2)$ 后，拐点骤降至 $t \approx (1/50)^{1/2} = \mathbf{0.141}$！
+              </p>
+              <p>
+                这会让 LSH 变得极度“宽松”：哪怕只有 15% 重合度的两篇无关文档也有超过一半概率撞进同一个桶，导致<strong>假阳性（False Positive）候选对数量呈爆炸式增长</strong>，后续精确 Jaccard 复核阶段与哈希桶内存开销都会崩掉。反之，增大 $r$、减小 $b$ 则提高阈值、更加严格（适合只删高度抄袭/近精确重复）。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3. 假设你有 10,000 张 H100 卡天预算（约 $3.42 \times 10^{23}$ FLOPs）。根据 Chinchilla 曲线，直接按最优解训一个 55B 模型，还是训一个 17B 的过训模型？两种选择在工程上各自适用什么场景？</summary>
+            <div class="quiz-answer">
+              <p>
+                从上面脚本的真实计算结果可见：在相同 10,000 H100 卡天算力下，Chinchilla 最优的 <strong>55.3B 模型（训 1.03T Token）</strong> 预测 Loss 为 <code>1.9917</code>；而把参数压到 <strong>16.9B 并过训 200N（训 3.38T Token）</strong> 的预测 Loss 为 <code>2.0072</code>，仅高出 <code>0.0155</code>。
+              </p>
+              <p>
+                • 如果你是做<strong>一次性的离线评测 / 蒸馏教师模型 / 极低 QPS 的旗舰闭源 API</strong>，训练预算最贵而推理占比小，应贴近 Chinchilla 最优（55B）以榨干最低 Loss。<br>
+                • 如果你的模型要<strong>开源发布或面向高并发线上服务</strong>，17B 模型在 BF16 下单卡 H100 即可轻松放下（无需跨卡 TP 通信开销），Decode 带宽吞吐比 55B 快 <strong>3.3×</strong>，全生命周期总成本（训练 + 推理）远低于 55B——这正是现代开源 LLM 普遍过训到 $150N$–$1000N$ 的根本原因。
+              </p>
+            </div>
+          </details>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

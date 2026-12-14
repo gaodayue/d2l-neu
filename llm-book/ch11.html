@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 11 章 · 高效推理：KV Cache、量化与投机采样 · LLM Systems</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch11.js"></script>
+</head>
+<body data-chapter="ch11">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 11 章 · 高效推理</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part IV · 后训练与生产级 Serving · Chapter 11</div>
+          <h1>高效推理：KV Cache、量化与投机采样</h1>
+          <p class="chapter-lead">
+            训练只需跑一次，推理却要服务亿万次请求。自回归生成拥有极其分裂的硬件画像：首阶段 <strong>Prefill</strong> 是填满 Tensor Core 的计算密集型 GEMM，而随后漫长的 <strong>Decode</strong> 阶段瞬间坠落到 <strong>HBM 内存带宽墙</strong> 之下，每秒只搬运权重却几乎不做算术。本章从系统性能模型出发，逐一攻克推理三大核心优化武器：用 <strong>KV Cache + GQA</strong> 消除 $O(T^2)$ 冗余并压缩显存，用 <strong>INT8 / INT4 Quantization</strong> 与 <strong>SmoothQuant</strong> 砍半带宽流量并驯服离群值，以及借鉴 CPU 分支预测思想的零损 <strong>Speculative Decoding</strong>。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 50 min</span>
+            <span class="meta-pill">🐍 随书脚本 <code>code/ch11_kv_cache_quant_spec.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式可视化实验</span>
+            <span class="meta-pill">🎯 前置依赖：第 6、7 章</span>
+          </div>
+        </header>
+
+        <h2 id="prefill-vs-decode">11.1 推理的两张面孔：Prefill vs Decode 与 KV Cache</h2>
+        <p>
+          回顾第 6 章的朴素自回归生成循环：为了吐出第 $t+1$ 个 Token，模型把整个前缀 $x_{1:t}$ 塞进所有 $L$ 层 Transformer，算出全部位置的隐藏状态后，只取最后一个位置 $t$ 的 logits 采样，然后把新 Token 拼上去，下一轮再把 $x_{1:t+1}$ 从头算一遍！由于因果注意力（Causal Attention）是严格下三角的，历史位置 $s \lt t$ 的 Key 和 Value 向量永远不会受到新 Token 的影响。这种无缓存做法在生成 $T$ 个 Token 时重复投影了 $O(T^2)$ 次 Token。
+        </p>
+
+        <h3>KV Cache：用空间换时间的经典缓存</h3>
+        <p>
+          把历史步已经算好并施加过 RoPE 旋转的 $\mathbf{K}_{1:t-1}, \mathbf{V}_{1:t-1}$ 缓存在 GPU 显存中（<strong>KV Cache</strong>），生成流程立刻拆成物理特性截然相反的两阶段：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>推理阶段</th>
+                <th>单步输入形状</th>
+                <th>核心算子形态</th>
+                <th>算术强度（BF16）</th>
+                <th>Roofline 瓶颈与指标</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Prefill（预填充）</strong></td>
+                <td>整个 Prompt $(B, P, d)$</td>
+                <td>矩阵×矩阵（GEMM）</td>
+                <td>$\approx B \cdot P \gg 150\text{ FLOP/B}$</td>
+                <td><strong>Compute-Bound</strong>（决定首字延迟 TTFT）</td>
+              </tr>
+              <tr>
+                <td><strong>Decode（逐字解码）</strong></td>
+                <td>单个新 Token $(B, 1, d)$</td>
+                <td>向量×矩阵（GEMV）</td>
+                <td>$B=1$ 时 $\le 1.0\text{ FLOP/B}$</td>
+                <td><strong>Memory-Bandwidth-Bound</strong>（决定字间延迟 TPOT）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          为什么只缓存 Key 和 Value，而不缓存 Query $\mathbf{q}_s$？因为第 $s$ 步的 $\mathbf{q}_s$ 只用于生成第 $s+1$ 个 Token，之后永远不会再被任何未来步骤读取。
+        </p>
+
+        <h3>KV Cache 显存账本与 MHA / GQA / MQA 压缩</h3>
+        <p>
+          消灭了冗余计算后，<strong>显存容量与带宽</strong>立刻成为新的天花板。对于一个包含 $L$ 层、批大小 $B$、序列长度 $T$、每层拥有 $H_{\text{kv}}$ 个 KV 头（每头维度 $d_h$）、每个元素占 $b$ 字节（BF16 为 $2$，FP8 为 $1$）的模型，KV Cache 占用的总字节数为：
+        </p>
+        $$M_{\text{KV}}(B, T) = 2 \cdot b \cdot B \cdot L \cdot T \cdot H_{\text{kv}} \cdot d_h \quad \text{bytes}.$$
+        <p>
+          同时，单步 Decode 的带宽上限吞吐受限于“全量权重 + 当前 Batch 全部 KV Cache”的 HBM 读取流量（设 HBM 带宽为 $\mathcal{B}_{\text{HBM}}$）：
+        </p>
+        $$\text{Throughput}(B, T) \le \frac{B \cdot \mathcal{B}_{\text{HBM}}}{M_{\text{weights}} + B \cdot M_{\text{KV}}(1, T)}.$$
+        <p>
+          当 $B$ 较小时，权重读取被 $B$ 个请求均摊，吞吐近乎线性增长（所谓的“免费批处理”）；一旦 $B \cdot M_{\text{KV}}$ 追上 $M_{\text{weights}}$，系统彻底撞上 <strong>KV 带宽墙</strong>，且显存容量先一步把并发数锁死。为了把 $M_{\text{KV}}$ 压下去，现代大模型架构普遍沿“头数”维度重构注意力：
+        </p>
+        <ul>
+          <li><strong>MHA（Multi-Head Attention）：</strong>每个 Query 头独占一份 KV 头（$H_{\text{kv}} = H_q$）。在 70B 级模型（$L=80, H_q=64, d_h=128$）的 BF16 下，单条 8K 上下文请求的 KV Cache 高达 <strong>20.0 GiB</strong>！</li>
+          <li><strong>GQA（Grouped-Query Attention）：</strong>每 $G = H_q / H_{\text{kv}}$ 个 Query 头共享同一组 KV 头（如 Llama-3-70B 与 Qwen3 采用 $H_{\text{kv}} = 8$）。KV Cache 容量与 Decode 读取带宽直接缩小 $8\times$ 至 <strong>2.5 GiB</strong>，而从头训练或通过均值池化（Mean Pooling）继续微调 5% 步数几乎无损质量。</li>
+          <li><strong>MQA（Multi-Query Attention）：</strong>所有 Query 头共享唯一 1 组 KV 头（$H_{\text{kv}} = 1$），显存极限压缩至 $0.3125\text{ GiB}$，但大模型表达力略逊于 GQA。此外，DeepSeek-V2/V3 的 <strong>MLA（Multi-Head Latent Attention）</strong> 沿通道维度把 KV 联合低秩投影到潜向量缓存，进一步把单 Token KV 压到接近 MQA 水平。</li>
+        </ul>
+
+        <!-- Viz 11A -->
+        <div class="viz-card" id="viz-kvcache">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 11A</span>
+              <h3 class="viz-title">Prefill vs Decode 计算演进与 H100 显存并发模拟器</h3>
+            </div>
+            <p class="viz-subtitle">单步或播放从 Prompt $P=8$ 生成至 $T=64$ 的过程，对比有无 KV Cache 的累计计算量，并切换 <code>MHA / GQA / MQA</code> 查看 70B 模型在单卡 80 GiB H100 上的并发容量变化。</p>
+          </div>
+          <div class="viz-controls">
+            <button class="viz-btn" id="kv-play-btn" type="button">▶ 播放 Decode</button>
+            <button class="viz-btn" id="kv-step-btn" type="button">单步 (+1)</button>
+            <button class="viz-btn" id="kv-reset-btn" type="button">重置</button>
+            <div class="viz-control">
+              <label for="kv-t-slider">长度 T</label>
+              <input id="kv-t-slider" type="range" min="8" max="64" step="1" value="16">
+              <span class="viz-val" id="kv-t-val">16</span>
+            </div>
+            <div class="viz-btn-group">
+              <button class="viz-btn" type="button" data-kv-arch="mha">MHA (32 KV)</button>
+              <button class="viz-btn active" type="button" data-kv-arch="gqa">GQA (8 KV)</button>
+              <button class="viz-btn" type="button" data-kv-arch="mqa">MQA (1 KV)</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas id="kv-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">当前生成进度</div>
+              <div class="viz-metric-value" id="kv-m-len">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">累计计算节省</div>
+              <div class="viz-metric-value teal" id="kv-m-ratio">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">70B 单请求 KV (8K)</div>
+              <div class="viz-metric-value" id="kv-m-gb">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">80G H100 最大并发</div>
+              <div class="viz-metric-value accent" id="kv-m-batch">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="quantization-outliers">11.2 量化推理：突破带宽墙与驯服离群值 Outliers</h2>
+        <p>
+          既然小批量 Decode 的延迟几乎严格正比于“每吐出一个 Token 从 HBM 读取的字节数”，最直接的系统加速手段就是<strong>把每个权重和激活从 16-bit 压到 8-bit 甚至 4-bit</strong>。对称均匀 INT8 量化将浮点张量 $X$ 按缩放因子 $s = \max |X| / 127$ 映射到 $[-127, 127]$ 的整数网格：
+        </p>
+        $$Q(X) = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{X}{s}\right),\, -127,\, 127\right), \qquad \hat{X} = s \cdot Q(X).$$
+
+        <h3>Weight-Only (W4A16) vs W8A8：决定加速场景的分界点</h3>
+        <ul>
+          <li><strong>仅权重量化（W8A16 / W4A16，如 AWQ、GPTQ、Marlin）：</strong>权重以 INT4/INT8 紧凑存储（如每 128 个元素配一个 FP16 scale，有效位宽 $b_{\text{eff}} = 4 + 16/128 = 4.125\text{ bit}$），在专门的融合核函数（如 Marlin）内部读入 SRAM/寄存器后即时反量化为 FP16/BF16 与激活相乘。在 Decode 小批量区间，流量减少近 $4\times$，速度逼近理论字节比；但当 Batch 超过硬件拐点 $B^* = \frac{\pi \cdot w_f}{2 \mathcal{B}_{\text{HBM}}}$ 转入 Compute-Bound 时，由于底层仍用 FP16 Tensor Core 计算，W4A16 的加速优势逐渐消退。</li>
+          <li><strong>权重+激活联合量化（W8A8 INT8 / FP8）：</strong>两端都压到 8-bit，直接启用 Hopper/Ada 架构上算力翻倍的 INT8 / FP8 Tensor Core，因此在 Compute-Bound 的 <strong>Prefill 和大批量 Decode</strong> 下也能获得近 $2\times$ 吞吐增益。</li>
+        </ul>
+
+        <h3>系统性离群值（Emergent Outliers）与 SmoothQuant 数学魔术</h3>
+        <p>
+          然而当你兴冲冲把激活值也做 Per-Tensor INT8 量化时，模型困惑度（Perplexity）会瞬间雪崩！Dettmers et al. (2022) 揭示了大模型的惊人现象：当参数超过数 B 规模，Transformer 的激活张量 $X \in \mathbb{R}^{T \times d_{\text{in}}}$ 中会出现极少数固定通道（<strong>Outlier Channels</strong>），它们在几乎所有 Token 上的幅值比其余 99% 的正常通道大出 <strong>$20\times \sim 100\times$</strong>！
+        </p>
+        <p>
+          如果使用单一全局缩放因子（<strong>Per-Tensor</strong>），这几个离群通道会把 $s$ 拉高几十倍，导致其余正常通道的全部数值落入 $\{-1, 0, +1\}$ 三个整数刻度，有效比特数暴跌 5–6 bit；而如果改为按通道量化（<strong>Per-Channel</strong>），每个输入通道拥有独立缩放因子 $s_j$，MSE 误差可以骤降两个数量级。但这里有个硬件死结：矩阵乘法 $Y = X W^\top$ 沿输入通道维度 $j$ 做内积累加，硬件 INT8 GEMM 核函数无法在内积循环里对每个 $j$ 乘以不同浮点 $s_j$！
+        </p>
+        <div class="callout math">
+          <div class="callout-title">📐 SmoothQuant 等价重缩放：把量化难度从激活搬家到权重</div>
+          <p>
+            既然权重分布平滑、激活尖峰剧烈，<strong>SmoothQuant</strong>（Xiao et al., 2023）利用线性代数恒等式，在离线阶段把各通道的尺度因子 $s_j$ 从激活“搬移”到权重上：
+          </p>
+          $$Y = X W^\top = \big(X \operatorname{diag}(\mathbf{s})^{-1}\big)\big(W \operatorname{diag}(\mathbf{s})\big)^\top = \tilde{X}\tilde{W}^\top, \qquad s_j = \frac{(\max_i |X_{ij}|)^\alpha}{(\max_k |W_{kj}|)^{1-\alpha}}.$$
+          <p>
+            在无量化浮点下这是<strong>严格数学恒等式</strong>，且 $\operatorname{diag}(\mathbf{s})^{-1}$ 可以直接零开销融合进前一层 RMSNorm 的缩放参数 $\gamma$ 中！取 $\alpha = 0.5$ 时，激活和权重在该通道的幅值范围精确平衡到几何均值 $\sqrt{a_j w_j}$，使得原本尖刺林立的 $\tilde{X}$ 变得温顺平滑，直接支持硬件友好的 Per-Tensor / Per-Token W8A8 整数矩阵乘！同理，<strong>AWQ</strong> 复用这一恒等式，利用激活幅值识别出 1% 最显著的权重通道并在 4-bit 权重量化前放大保护它们。而在 <strong>KV Cache 量化</strong>（如 KIVI、FP8 KV）中，也遵循同样的分布洞察：Key 存在固定通道离群值，适合 <strong>Per-Channel</strong> 量化（甚至在 RoPE 旋转前量化效果更佳）；Value 分布均匀，适合 <strong>Per-Token</strong> 量化。
+          </p>
+        </div>
+
+        <h2 id="speculative-decoding">11.3 Speculative Decoding：把 CPU 分支预测搬进 LLM Decode</h2>
+        <p>
+          现在我们把目光回到单流 Decode 的最大死穴：串行数据依赖。要生成第 $t+2$ 个 Token，必须先等第 $t+1$ 个 Token 算完，所以每次只送进 1 个 Token，把整个 70B 权重从 HBM 拖过一遍，算术强度只有 $1\text{ FLOP/B}$，Tensor Core 99% 的时间都在发呆！反过来想：既然带宽才是瓶颈，把 <strong>1 个 Token</strong> 换成 <strong>5 个 Token</strong> 并行送进大模型做一次前向，权重还是只读一遍，延迟几乎一模一样！
+        </p>
+        <p>
+          系统工程师此刻一定会拍案叫绝：<strong>这不就是现代超标量 CPU 里的分支预测（Branch Prediction）与乱序推测执行（Speculative Execution）吗？</strong>
+        </p>
+
+        <h3>起草 — 并行验证 — 拒绝重采样：数学上 100% 零损！</h3>
+        <p>
+          <strong>Speculative Decoding（投机采样）</strong>（Leviathan et al., 2023; Chen et al., 2023）配对一个极小、极快的 <strong>Draft 模型 $q$</strong>（比如 0.6B 模型或目标模型自带的 EAGLE 轻量化预测头）与昂贵的 <strong>Target 大模型 $p$</strong>（比如 70B），每一轮执行四步：
+        </p>
+        <ol>
+          <li><strong>廉价起草（Draft）：</strong>小模型 $q$ 自回归串行预测 $k$ 个候选 Token $x_1, x_2, \dots, x_k$，记录每步概率分布 $q_1, \dots, q_k$。</li>
+          <li><strong>单次并行验证（Verify）：</strong>把已确认前缀末尾与这 $k$ 个候选 Token 拼成宽度为 $k+1$ 的序列，<strong>一次性并行</strong>送入大模型 $p$，一次前向同时吐出全部 $k+1$ 个位置的条件分布 $p_1, p_2, \dots, p_{k+1}$。</li>
+          <li><strong>拒绝采样检验（Rejection Sampling）：</strong>从 $i = 1$ 到 $k$ 依次校验：如果 $p_i(x_i) \ge q_i(x_i)$ 则直接接受；否则以概率 $\frac{p_i(x_i)}{q_i(x_i)}$ 接受。一旦在某个位置 $j$ 首次被拒绝，立刻丢弃后续所有草稿 $x_{j+1:k}$（等价于 CPU 分支预测失败后的 <strong>Pipeline Squash</strong> 并回滚 KV Cache 指针），并从修正后的<strong>残差分布</strong>重采一个合法 Token：
+          $$x'_j \sim p_{\text{res}}(x) = \frac{\max\!\big(0,\, p_j(x) - q_j(x)\big)}{\sum_{v} \max\!\big(0,\, p_j(v) - q_j(v)\big)}.$$</li>
+          <li><strong>白嫖 Bonus Token：</strong>如果全部 $k$ 个起草 Token 悉数通过，Target 并行算出的第 $k+1$ 个分布 $p_{k+1}$ 已经现成在手，直接再采样 1 个 <strong>Bonus Token</strong>，单轮净产出 $k+1$ 个 Token！</li>
+        </ol>
+
+        <div class="callout insight">
+          <div class="callout-title">✅ 为什么它严格零损？三行证明 $P(Z = x) \equiv p(x)$</div>
+          <p>
+            记总接受概率为 $\beta = \sum_v \min(p(v), q(v))$，则归一化残差分布的分母恰好等于拒绝概率 $1 - \beta = \sum_v \max(0, p(v) - q(v))$。因此任意词 $x$ 被输出的总概率为“起草并接受”加上“被拒后重采到 $x$”：
+          </p>
+          $$P(Z = x) = \underbrace{q(x)\min\!\left(1, \frac{p(x)}{q(x)}\right)}_{\min(p(x), q(x))} + (1 - \beta)\cdot \frac{\max(0, p(x) - q(x))}{1 - \beta} = \min(p(x), q(x)) + \max(0, p(x) - q(x)) = p(x)!$$
+          <p>
+            这不是近似，也不是启发式加速——无论 Draft 模型 $q$ 有多弱，最终输出的联合概率分布与单独运行大模型 $p$ <strong>数学上完全等价</strong>！（工程红线：验证时的 $p$ 与 $q$ 必须经过完全相同的 Temperature / Top-k / Top-p 后处理。）
+          </p>
+        </div>
+
+        <h3>加速比公式与失效边界</h3>
+        <p>
+          设每个位置的平均接受率为 $\alpha = 1 - \text{TV}(p, q)$，Draft 生成 1 个 Token 的耗时是 Target 单步耗时的 $c$ 倍（如 $c \approx 0.1$）。在带宽受限区（Target 验证 $k+1$ 个与验证 $1$ 个耗时近似相同），每轮期望接受 Token 数与端到端加速比满足：
+        </p>
+        $$\mathbb{E}[N] = \sum_{i=0}^{k} \alpha^i = \frac{1 - \alpha^{k+1}}{1 - \alpha}, \qquad S(\alpha, k, c) = \frac{\mathbb{E}[N]}{k \cdot c + 1} = \frac{1 - \alpha^{k+1}}{(1 - \alpha)(k \cdot c + 1)}.$$
+        <p>
+          工程师必须牢记两个<strong>反降速失效区</strong>：（1）必须满足 $\alpha \gt c$ 才存在令 $S \gt 1$ 的 $k$，否则小模型瞎猜白白浪费时间；（2）当线上并发 Batch 已经很大、Target 本身跨过 Roofline 拐点变成 Compute-Bound 时，并行验证 $k+1$ 个 Token 不再“免费”，而是成倍拉长单步延迟，此时 Serving 引擎应动态调低 $k$ 或关闭投机采样。
+        </p>
+
+        <!-- Viz 11B -->
+        <div class="viz-card" id="viz-spec">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 11B</span>
+              <h3 class="viz-title">Speculative Decoding 分支预测步进器与加速曲线</h3>
+            </div>
+            <p class="viz-subtitle">点击“下一步骤”完整体验 <code>起草 → Target 并行验证 → 接受/拒绝重采样 → 下一轮</code> 四阶段流水线，调节接受率 $\alpha$、前瞻步数 $k$ 与 Draft 耗时比 $c$ 观察加速比何时穿越 1.0× 盈亏线。</p>
+          </div>
+          <div class="viz-controls">
+            <button class="viz-btn primary" id="spec-next-btn" type="button">下一步骤 →</button>
+            <button class="viz-btn" id="spec-auto-btn" type="button">▶ 自动演示</button>
+            <button class="viz-btn" id="spec-reset-btn" type="button">重置</button>
+            <div class="viz-control">
+              <label for="spec-alpha">接受率 α</label>
+              <input id="spec-alpha" type="range" min="0.30" max="0.95" step="0.05" value="0.80">
+              <span class="viz-val" id="spec-alpha-val">0.80</span>
+            </div>
+            <div class="viz-control">
+              <label for="spec-k">前瞻 k</label>
+              <input id="spec-k" type="range" min="2" max="6" step="1" value="4">
+              <span class="viz-val" id="spec-k-val">4</span>
+            </div>
+            <div class="viz-control">
+              <label for="spec-c">耗时比 c</label>
+              <input id="spec-c" type="range" min="0.05" max="0.30" step="0.05" value="0.10">
+              <span class="viz-val" id="spec-c-val">0.10</span>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas id="spec-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">理论每轮产出 E[N]</div>
+              <div class="viz-metric-value accent" id="spec-m-en">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">理论端到端加速比 S</div>
+              <div class="viz-metric-value teal" id="spec-m-speedup">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">本轮提交结果</div>
+              <div class="viz-metric-value" id="spec-m-round">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">累计实测均产</div>
+              <div class="viz-metric-value" id="spec-m-avg">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="code-practice">11.4 原生 PyTorch 实操：KV Cache、Per-Channel 量化与投机采样</h2>
+        <p>
+          完整脚本位于 <code>code/ch11_kv_cache_quant_spec.py</code>。我们在纯 PyTorch 下实现了带 RoPE 与 GQA 的 <code>MiniCausalLM</code>，验证开启 KV Cache 生成 128 Token 取得 <strong>3.71×</strong> 实测加速且 Logits 误差低于 $1.5 \times 10^{-6}$；在含 4 个 $40\times$ 离群通道的激活矩阵上对比 Per-Tensor 与 Per-Channel INT8 量化（MSE 暴降 <strong>222.7×</strong>）及 SmoothQuant（W8A8 相对误差缩小 <strong>5.6×</strong>）；最后在 60,000 个 Token 上实证 Speculative Decoding ($k=4$) 相对于解析真值的全变差距离仅 <code>0.005</code>，实测每轮产出 <code>4.03 tokens</code> 与理论公式 <code>4.04</code> 严丝合缝。
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch11_kv_cache_quant_spec.py（核心片段 · 完整版共 265 行）</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python"># 1. GQA Causal Attention 中按 start_pos 原地写入 KV Cache
+if kv_cache is not None:
+    k_buf, v_buf = kv_cache
+    k_buf[:, :, start_pos:start_pos + T, :] = k
+    v_buf[:, :, start_pos:start_pos + T, :] = v
+    k_full = k_buf[:, :, :start_pos + T, :]
+    v_full = v_buf[:, :, :start_pos + T, :]
+
+# 2. SmoothQuant 等价重缩放：把离群通道难度从 X 转移至 W
+a_max = X.abs().amax(dim=0)
+w_max = W.abs().amax(dim=0)
+s = (a_max.pow(0.5) / w_max.pow(0.5)).clamp(min=1e-6)
+X_smooth, W_smooth = X / s[None, :], W * s[None, :]
+
+# 3. Speculative Decoding 拒绝采样 + 残差重采样核心循环
+for i in range(k):
+    x_i = draft_toks[i]
+    accept_prob = min(1.0, (p_batch[i, x_i] / q_batch[i, x_i]).item())
+    if torch.rand(1).item() &lt; accept_prob:
+        emit(x_i)
+    else:
+        residual = torch.clamp(p_batch[i] - q_batch[i], min=0.0)
+        resampled = torch.multinomial(residual / residual.sum(), 1).item()
+        emit(resampled)
+        break  # 冲刷后续草稿并回滚 KV Cache 指针</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · uv run --no-project --python 3.12 --with torch python llm-book/code/ch11_kv_cache_quant_spec.py</span>
+            <pre>========================================================================
+1. KV Cache 数值等价性、生成加速实测与 MHA/GQA/MQA 显存账本
+========================================================================
+生成配置: Prompt=32 tokens + Decode=128 tokens (4层 MiniCausalLM, d=256)
+  无 KV Cache 耗时:   277.7 ms
+  有 KV Cache 耗时:    74.8 ms  -&gt; 实测加速 3.71x
+  生成序列完全一致: True, 最大 Logits 偏差: 1.43e-06 (&lt; 1e-5)
+
+70B 模型 KV Cache 显存账本 (L=80, d_h=128, BF16, T=8192, 可用 KV 显存=42 GiB):
+  MHA (H_kv=64)  : 20.000 GiB / req | 单卡最大并发 Batch =   2
+  GQA (H_kv=8)   :  2.500 GiB / req | 单卡最大并发 Batch =  16
+  MQA (H_kv=1)   :  0.312 GiB / req | 单卡最大并发 Batch = 134
+
+========================================================================
+2. 离群值 (Outliers) 下的 Per-Tensor vs Per-Channel INT8 量化与 SmoothQuant
+========================================================================
+激活矩阵 X: shape=(128, 512), 正常通道 std≈1.0, 4 个离群通道 std≈40.0
+  Per-Tensor INT8  -&gt; MSE =  0.14388 | SQNR =  19.9 dB
+  Per-Channel INT8 -&gt; MSE =  0.00065 | SQNR =  43.4 dB  (MSE 降低 222.7x!)
+GEMM 输出相对误差 ||Y_q - Y_fp32||_F / ||Y_fp32||_F (W8A8):
+  朴素 W8A8 (Per-Tensor Act):         9.96%
+  SmoothQuant (alpha=0.5) + W8A8:     1.77%  (误差缩小 5.6x)
+
+========================================================================
+3. Speculative Decoding (k=4) 拒绝采样与精确分布等价验证
+========================================================================
+各状态单步理论接受率 sum min(p, q): [0.903, 0.939, 0.886, 0.877, 0.862, 0.896] (加权均值 α=0.893)
+采样样本量 = 60,000 tokens (Lookahead k=4):
+  解析平稳分布 pi* (真值):      [0.1597, 0.1661, 0.1862, 0.191, 0.1697, 0.1273]
+  Direct Target 采样分布:       [0.1607, 0.1666, 0.1883, 0.1886, 0.1679, 0.1279] (TV=0.0041)
+  Speculative Decoding 采样分布: [0.1616, 0.1681, 0.1863, 0.1919, 0.1664, 0.1256] (TV=0.0050)
+  两者全变差距离 TV(Direct, Spec) = 0.0057 (与真值采样噪声同量级，零分布偏移!)
+  Target 并行验证调用次数: 14,874 -&gt; 实测每轮产出 4.03 tokens (理论公式 (1-a^(k+1))/(1-a) = 4.04)
+  当 Draft/Target 耗时比 c=0.10 时，预期端到端加速比 = 2.88x</pre>
+          </div>
+        </div>
+
+        <h2 id="self-check">11.5 本章自测（Systems Check）</h2>
+        <section class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 如果你用 PyTorch 写了一个“假量化（Fake Quantization）”脚本把权重四舍五入到 INT4 网格再转回 BF16 存起来，实测 Decode 速度会变快吗？</summary>
+            <div class="quiz-answer">
+              <p><strong>完全不会变快！</strong>单流 Decode 是 HBM 带宽受限的。Fake Quantization 只能用来评估精度损失，由于权重在显存里仍然占 16 bit，GPU 搬运的字节数一比特都没减少。必须把权重按 INT4 位打包（2 个数压进 1 个字节），并配合在 SRAM/寄存器里即时解包反量化的融合内核（如 Marlin / tinygemm），才能把字节缩减兑现成真实 tok/s 加速。</p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2. 为什么 Speculative Decoding 在高并发大 Batch 场景（例如 Batch = 128）下收益会大幅缩水甚至倒挂？</summary>
+            <div class="quiz-answer">
+              <p>投机采样的免费午餐来自 Decode 的“算力冗余”——小批量下一次前向验证 $k+1$ 个 Token 几乎不增加 HBM 读取流量，时间基本持平。但当并发 Batch 足够大（跨过 Roofline 拐点），系统已经变成 <strong>Compute-Bound</strong>，Tensor Core 早就跑满了；此时再把每个请求的序列宽度放大 $(k+1)\times$，Target 的验证耗时会线性暴涨，不仅无法加速，任何被拒绝的草稿还会直接浪费昂贵的有效算力。</p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3. 为什么 KIVI 等 KV Cache 量化方案对 Key 采取 Per-Channel 量化、而对 Value 采取 Per-Token 量化？</summary>
+            <div class="quiz-answer">
+              <p>实测统计发现，Key 张量继承了隐藏状态中的<strong>固定通道离群值</strong>（少数几个通道在几乎所有 Token 位置上幅值极大），按通道独立分配 scale 才能避免正常通道精度崩塌；而 Value 张量没有明显的跨 Token 通道尖峰，幅值差异主要体现在不同 Token 之间，因此按 Token 维度量化更贴合其分布——而且每生成一个新 Token 时 Value 的 scale 可以立刻计算落地，无需等待凑齐一整批历史 Token！</p>
+            </div>
+          </details>
+        </section>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

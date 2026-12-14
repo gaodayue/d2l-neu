@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 9 章 · 分布式并行：DDP、FSDP、TP 与 PP · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch09.js"></script>
+</head>
+<body data-chapter="ch09">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">面向系统工程师的 LLM 原理与实践</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part III · 硬件性能与规模化训练 · 第 9 章</div>
+          <h1>分布式并行：DDP、FSDP、TP 与 PP</h1>
+          <p class="chapter-lead">
+            上一章的显存账本已经给出了冰冷的物理判决：一个 70B 模型的静态训练态高达 <strong>1,120 GB</strong>，就算开启 Activation Checkpointing，也至少需要跨越数十张 80 GB H100 才能装下；更何况要在几周内跑完数万亿 Token，必须动用上千张 GPU 协同计算。
+            对系统工程师而言，大模型分布式训练本质上就是一道经典的<strong>网络拓扑感知的分布式状态机与集合通信调度题</strong>：怎么切分状态？发什么集合通信原语？把哪条并行轴映射到哪一层物理网络？
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 55 分钟</span>
+            <span class="meta-pill">🐍 <code>code/ch09_parallelism_sim.py</code></span>
+            <span class="meta-pill">⚡ 4 模式 3D 并行与流水线模拟器</span>
+          </div>
+        </header>
+
+        <h2 id="network-collectives">1. 集群网络带宽墙与集合通信原语</h2>
+        <p>
+          任何分布式系统的架构都受制于物理网络的分层。现代 GPU 训练集群由截然不同的<strong>两层网络（Two-Tier Interconnect）</strong>构成，两层之间横亘着将近一个数量级的带宽悬崖：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>互联层级（以 HGX H100 集群为例）</th>
+                <th>典型覆盖域</th>
+                <th>单卡单向带宽 $\beta$</th>
+                <th>相对 HBM3 (3.35 TB/s)</th>
+                <th>适合承载的通信模式</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Scale-Up：NVLink 4 + NVSwitch</strong></td>
+                <td>单节点内 8 卡全互联</td>
+                <td><strong>450 GB/s</strong>（双向 900）</td>
+                <td>慢 ~7.4×</td>
+                <td>高频、阻塞式激活同步（<strong>Tensor Parallel</strong>）</td>
+              </tr>
+              <tr>
+                <td><strong>Scale-Out：InfiniBand NDR 400G</strong></td>
+                <td>跨节点（数十至数万卡）</td>
+                <td><strong>50 GB/s</strong>（每卡 1 块 NIC）</td>
+                <td>慢 ~67×（比 NVLink 慢 9×）</td>
+                <td>可计算重叠的梯度同步（<strong>DP/FSDP</strong>）或点对点（<strong>PP</strong>）</td>
+              </tr>
+              <tr>
+                <td><strong>低配机内 PCIe 4.0/5.0 ×16</strong></td>
+                <td>普通消费级/PCIe 服务器</td>
+                <td>≤32 – 64 GB/s</td>
+                <td>慢 50×–100×</td>
+                <td>切忌开启高并行度 TP，优先 FSDP/PP</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>四类核心集合通信（Collectives）与 Ring AllReduce 公式</h3>
+        <p>
+          在 NCCL 通信库中，绝大多数并行策略只依赖以下三个基本原语（设集群通信组共有 $W$ 张卡，待同步完整张量总大小为 $S$ 字节，单卡链路带宽 $\beta$，单跳固定延迟 $\alpha$）：
+        </p>
+        <ul>
+          <li><strong>AllGather</strong>：每张卡初始持有 $S / W$ 分片，通信后每张卡拼齐完整的 $S$ 字节。在环形拓扑（Ring）中经 $W - 1$ 跳，每卡收发字节数为 $\frac{W - 1}{W} S$。</li>
+          <li><strong>ReduceScatter</strong>：每张卡初始持有完整的 $S$ 字节（如本地梯度），按元素求全局和后，每张卡只拿回属于自己的 $S / W$ 分片。每卡收发字节数同样为 $\frac{W - 1}{W} S$。</li>
+          <li><strong>Ring AllReduce = ReduceScatter + AllGather</strong>：每张卡初始持有完整 $S$ 字节，最终每张卡都拿到全局求和后的完整 $S$ 字节！总步数为 $2(W - 1)$ 跳，严格耗时由经典的 $\alpha\text{-}\beta$ 模型给出：</li>
+        </ul>
+        $$T_{\text{Ring-AllReduce}}(S, W) \;=\; 2(W - 1)\alpha \;+\; \mathbf{2\,\frac{W - 1}{W}\,\frac{S}{\beta}}$$
+        <div class="callout insight">
+          <div class="callout-title">💡 Ring AllReduce 的带宽最优奇迹</div>
+          <p>
+            盯着系数 $2\frac{W-1}{W}$ 看！哪怕卡数 $W$ 从 8 张暴涨到 1,024 张，只要消息体积 $S$ 足够大（忽略延迟项 $\alpha$），<strong>每张卡收发的总字节数永远收敛在常数 $2S$ 以下，与集群规模 $W$ 无关</strong>！
+            这是因为环形流水线让所有 $W$ 张卡的发送和接收网卡同时满载运转，彻底避免了星型拓扑（Parameter Server）的单点中心瓶颈。（当消息极小、延迟 $\alpha$ 主导时，NCCL 会自动切换为双二叉树 Double Binary Tree，把跳数从 $O(W)$ 压到 $O(\log W)$。）
+          </p>
+        </div>
+
+        <h2 id="ddp-vs-fsdp">2. 数据并行演进：从 DDP 到 FSDP / ZeRO-3</h2>
+        <p>
+          最直观的扩展方式是 <strong>DDP（Distributed Data Parallel，数据并行）</strong>：把大 Batch 均匀切分给 $W$ 张卡，每张卡保存一份<strong>100% 完整的模型权重、梯度与 AdamW 优化器状态</strong>，各自独立跑前向和反向，最后通过一次 <code>AllReduce</code> 对梯度求平均并各自更新权重。
+          工程上，PyTorch DDP 会把梯度按层分桶（Bucket），在反向传播算到第 $l$ 层时就异步启动第 $l+1$ 层梯度的 <code>AllReduce</code>，实现高度的通信计算重叠（Overlap）。
+        </p>
+        <p>
+          但 DDP 有一处极其刺眼的内存冗余：<strong>$W$ 张卡把完全相同的 $16P$ 静态训练状态死板地复制了 $W$ 份</strong>！对 7B 模型（$16P = 112\text{ GB}$），就算给你 64 张 80 GB H100，DDP 依然一张卡都装不下！
+        </p>
+
+        <h3>ZeRO 三阶段与 PyTorch FSDP（ZeRO-3）状态机</h3>
+        <p>
+          微软 DeepSpeed 提出的 <strong>ZeRO（Zero Redundancy Optimizer）</strong> 与 PyTorch 原生的 <strong>FSDP（Fully Sharded Data Parallel）</strong> 用一把极其锋利的手术刀剔除了所有静态冗余，按切分深度分为三级：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>并行策略</th>
+                <th>每卡常驻静态显存（混合精度 16P）</th>
+                <th>每步通信量（每卡，相对 BF16 梯度 $2P$）</th>
+                <th>核心机制</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>DDP</strong></td>
+                <td>$2P + 2P + 12P = \mathbf{16P}$</td>
+                <td>$2\frac{W-1}{W} \cdot 2P$（1× AllReduce）</td>
+                <td>全量复制，反向末尾同步梯度</td>
+              </tr>
+              <tr>
+                <td><strong>ZeRO-1</strong></td>
+                <td>$2P + 2P + \frac{12P}{W}$</td>
+                <td>$2\frac{W-1}{W} \cdot 2P$（与 DDP 相同！）</td>
+                <td>仅切分 FP32 Master + AdamW 状态；反向 ReduceScatter + 更新后 AllGather 参数</td>
+              </tr>
+              <tr>
+                <td><strong>ZeRO-2</strong></td>
+                <td>$2P + \frac{14P}{W}$</td>
+                <td>$2\frac{W-1}{W} \cdot 2P$（与 DDP 相同！）</td>
+                <td>同时切分梯度与优化器，算完一层梯度即 ReduceScatter 并释放</td>
+              </tr>
+              <tr>
+                <td><strong>ZeRO-3 / FSDP</strong></td>
+                <td>$\mathbf{\frac{16P}{W}}$（线性缩减 $W\times$！）</td>
+                <td>$3\frac{W-1}{W} \cdot 2P$（<strong>1.5× DDP</strong>）</td>
+                <td>权重也彻底切分！前/反向按层 <code>AllGather</code> 临时拼装，算完立刻释放</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          理解 FSDP（ZeRO-3）只需把它看作一个<strong>按层滚动的分布式状态机</strong>：
+        </p>
+        <ol>
+          <li><strong>常驻态</strong>：每张卡永久只存每个 Transformer Layer 的 $1/W$ 参数分片和对应优化器分片（$16P / W$ 字节）。</li>
+          <li><strong>前向（按层滚动）</strong>：计算第 $l$ 层前，发起 <code>AllGather</code> 把全量 $W_l$ 拼进临时显存（同时后台异步预取第 $l+1$ 层）；算完第 $l$ 层后立刻 <code>reshard</code> 释放临时全量权重！</li>
+          <li><strong>反向（按层滚动）</strong>：反传到第 $l$ 层时再次 <code>AllGather</code> 拼装 $W_l$，算出本地全量梯度后立刻释放 $W_l$，并发起 <code>ReduceScatter</code>——每张卡只收回属于自己那 $1/W$ 权重的全局平均梯度。</li>
+          <li><strong>本地更新</strong>：每张卡完全零通信地用本地 $1/W$ 梯度更新本地 $1/W$ FP32 Master Weights 和 AdamW 动量！</li>
+        </ol>
+        <p>
+          只需多付出 <strong>50% 的额外通信量</strong>（多了一次前向权重 AllGather），FSDP 就把静态模型态的显存占用严格砍到了 $1/W$，并且只要每卡处理的 Token 数足够大（高于临界阈值 $T^*$），逐层预取的 AllGather 和后台 ReduceScatter 几乎可以完全隐藏在矩阵乘计算背后！
+        </p>
+
+        <h2 id="tensor-parallelism">3. Tensor Parallelism（Megatron-LM）：深入单层矩阵的切分艺术</h2>
+        <p>
+          当模型大到单个节点 8 张卡上 FSDP 每次 <code>AllGather</code> 仍吃紧、或者单层激活值依然撑爆显存、或者推理需要极低单请求延迟时，就必须打破“整层完整计算”的边界，把<strong>同一个矩阵乘切开分给多张卡并行算</strong>——这就是 <strong>Tensor Parallelism（张量并行，TP）</strong>。
+        </p>
+        <p>
+          如果随意把一个两层 MLP $Y = \text{GeLU}(X W_1) W_2$ 切分，中间非线性激活 $\text{GeLU}$ 会逼迫你在第一层之后做一次同步、第二层之后再做一次同步。NVIDIA <strong>Megatron-LM</strong> 提出了一个极其优雅的配对切分方案，将整个 MLP 的前向通信砍到了<strong>仅仅 1 次 AllReduce</strong>：
+        </p>
+        <ol>
+          <li><strong>第一层 ColumnParallel（按输出列切分 $W_1$）</strong>：把 $W_1 = [W_1^{(0)} \mid W_1^{(1)} \mid \dots \mid W_1^{(t-1)}]$ 纵向切给 $t$ 张卡。输入 $X$ 广播到各卡，第 $r$ 张卡独立算出 $H^{(r)} = \text{GeLU}(X W_1^{(r)})$。因为 $\text{GeLU}$ 是<strong>逐元素操作</strong>，满足 $\text{GeLU}([A \mid B]) = [\text{GeLU}(A) \mid \text{GeLU}(B)]$，这一步<strong>完全零通信</strong>！</li>
+          <li><strong>第二层 RowParallel（按输入行切分 $W_2$）</strong>：顺着 $H^{(r)}$ 已经按列切开的天然形态，把 $W_2$ 横向切成对应的行块 $W_2^{(r)}$，各卡直接本地做局部矩阵乘 $Y^{(r)} = H^{(r)} W_2^{(r)}$。</li>
+          <li><strong>唯一一次前向 AllReduce（算子 $g$）</strong>：由分块矩阵乘法恒等式 $H W_2 = \sum_{r=0}^{t-1} H^{(r)} W_2^{(r)}$，只需对所有卡的局部输出执行<strong>一次 <code>AllReduce(SUM)</code></strong>，加上一次偏置 $b_2$，立刻还原出与单卡严格数学等价的完整输出 $Y$！</li>
+        </ol>
+
+        <div class="callout math">
+          <div class="callout-title">📐 极其容易写错的反向共轭规则：算子 $(f, g)$</div>
+          <p>
+            写自定义 TP 算子时，新手最常漏掉输入广播点处的反向通信。Megatron-LM 把前后边界抽象为一对共轭算子：
+            <br>• <strong>入口算子 $f$</strong>：前向是恒等复制（将 $X$ 广播给 $t$ 张卡，零通信），但因为 $X$ 同时流入了 $t$ 条并行分支，根据链式法则 $\frac{\partial L}{\partial X} = \sum_{r=0}^{t-1} \frac{\partial L}{\partial X_r}$，<strong>反向必须执行 1 次 <code>AllReduce</code></strong>！
+            <br>• <strong>出口算子 $g$</strong>：前向是 <code>AllReduce</code> 求和 $Y = \sum_r Y^{(r)}$，因此 $\frac{\partial Y}{\partial Y^{(r)}} = I$，<strong>反向是恒等透传（零通信）</strong>！
+          </p>
+          <p>
+            Multi-Head Attention 的切分完全同理：把不同的注意力头（Attention Heads）均匀分给 $t$ 张卡（$W_Q, W_K, W_V$ 用 ColumnParallel，各卡独立算本地头的 FlashAttention 零通信，$W_O$ 用 RowParallel + 1 次 AllReduce）。于是，<strong>每个 Transformer Layer 完整一轮前向 + 反向总共触发精确的 4 次激活 AllReduce</strong>（Attention 前反向各 1 次 + MLP 前反向各 1 次）。
+          </p>
+        </div>
+
+        <h3>为什么 TP 必须死守在机内 NVLink 域（铁律的定量推导）？</h3>
+        <p>
+          让我们用第一性原理算一下每层 TP 的<strong>通信时间与计算时间之比 $\rho_{\text{TP}}$</strong>。设每卡微批次大小为 $b$、序列长度 $s$、隐藏维 $d$、BF16 字节数 $e = 2$、单层参数量 $P_L$、单卡有效算力 $\eta F$：
+        </p>
+        <ul>
+          <li><strong>每层通信字节（4 次 Ring AllReduce，每次张量 $b s d e$ 字节）</strong>：$V_{\text{comm}} = 4 \cdot 2\frac{t-1}{t} b s d e = 8\frac{t-1}{t} b s d e$，耗时 $T_{\text{comm}} = V_{\text{comm}} / \beta$。</li>
+          <li><strong>每层每卡计算量（切分到 $t$ 张卡）</strong>：$F_{\text{comp}} = 6 b s P_L / t$，耗时 $T_{\text{comp}} = F_{\text{comp}} / (\eta F)$。</li>
+        </ul>
+        <p>
+          两式相除，<strong>$b$、$s$ 和分母的 $t$ 全部神奇地约掉了</strong>：
+        </p>
+        $$\rho_{\text{TP}} \;=\; \frac{T_{\text{comm}}}{T_{\text{comp}}} \;=\; \frac{4}{3}\,\frac{(t - 1)\,d\,e\,(\eta F)}{P_L\,\beta}$$
+        <p>
+          这个公式揭示了一条极其深刻的分布式系统铁律：<strong>增大 Batch Size $b$ 或序列长度 $s$ 完全无法摊薄 TP 的通信占比！</strong>
+          代入 7B/8B 模型的真实参数（$P_L \approx 200\text{M}, d = 4096, e = 2, \eta F = 400\text{ TF}, t = 8$）：
+          在机内 <strong>NVLink 4（$\beta = 450\text{ GB/s}$）</strong> 上，$\rho_{\text{TP}} \approx \mathbf{0.34}$（配合 Sequence Parallel 与通信重叠依然高效）；
+          一旦硬把 $t = 8$ 跨过机箱拉到 <strong>InfiniBand（$\beta = 50\text{ GB/s}$）</strong> 上，$\rho_{\text{TP}}$ 立刻暴涨 9 倍到 <strong>$\mathbf{3.06}$——GPU 超过 75% 的时间都在发呆等网络同步</strong>！这就是为什么几乎所有千卡集群都严格限定 <strong>TP ≤ 8（绝不出单机 NVLink 域）</strong>。
+        </p>
+
+        <h2 id="pipeline-parallelism">4. Pipeline Parallelism（GPipe vs 1F1B）与 3D 并行拓扑映射</h2>
+        <p>
+          当单机 8 卡放不下整个超大模型（例如 70B–405B）的权重与激活，又严禁跨机做 TP 时，怎么跨节点切分模型本身？答案是 <strong>Pipeline Parallelism（流水线并行，PP）</strong>：把 $L$ 层 Transformer 按深度切成连续的 $P$ 个阶段（Stages），比如 80 层切成 4 个 20 层的 Stage 放到 4 台节点上。
+        </p>
+        <p>
+          Pipeline 最大的网络优势在于<strong>通信量极小</strong>：相邻节点之间不需要同步任何权重或梯度，只需在切分边界处点对点（<code>send/recv</code>）传递一份隐藏层激活 $[b, s, d]$（以及反向时传回同尺寸梯度），走 50 GB/s 的 InfiniBand 绰绰有余。
+          但它带来了 CPU 体系结构里最经典的难题——<strong>Pipeline Bubble（流水线空转气泡）</strong>：如果把一整个 Batch 直接喂给 Stage 0，Stage 1..3 只能干等，硬件利用率暴跌至 $1 / P$！
+        </p>
+
+        <h3>Micro-batching、GPipe 与 1F1B 的核心真相</h3>
+        <p>
+          解法与 CPU 指令流水线完全一致：把一个全局 Batch 拆分成 $M$ 个较小的 <strong>Micro-batches（微批次）</strong>依次灌入流水线，最后统一累加梯度再更新一次权重。设单微批次每阶段前向耗时 $F$、反向耗时 $B$（通常 $B \approx 2F$），在任何无重排的同步流水线中，填充（Warm-up）与排空（Cool-down）阶段不可避免产生 $(P - 1)(F + B)$ 的空闲时间，总步长跨度为 $(M + P - 1)(F + B)$，由此得到精确的 <strong>Bubble Fraction（气泡率）</strong>：
+        </p>
+        $$\text{Bubble Fraction} \;=\; \frac{(P - 1)(F + B)}{(M + P - 1)(F + B)} \;=\; \frac{P - 1}{P - 1 + M}$$
+        <p>
+          要想把气泡压到 15% 以下，通常需要微批次数 $M \ge 4 P$（如 $P = 4, M = 16$ 时气泡为 $3 / 19 = 15.8\%$）。然而，两种主流调度策略在显存上却天差地别：
+        </p>
+        <ul>
+          <li><strong>GPipe 调度</strong>：先一股脑跑完所有 $M$ 个微批次的 Forward，再统一跑所有 $M$ 个 Backward。后果是：在第一个微批次的 Backward 回来之前，Stage 0 必须同时在显存里囤积 <strong>全部 $M$ 份微批次的中间激活（$O(M)$ 显存）</strong>！想靠增大 $M$ 压低气泡，显存就会立刻 OOM！</li>
+          <li><strong>1F1B（One Forward, One Backward）调度</strong>：Stage $s$ 只需预热跑完 $P - s$ 个 Forward，立刻进入稳态——<strong>每完成 1 个 Backward（顺手释放 1 份激活显存），再发射 1 个新的 Forward</strong>！</li>
+        </ul>
+
+        <div class="callout warning">
+          <div class="callout-title">⚠ 破除常见误区：1F1B 的气泡率比 GPipe 更小吗？</div>
+          <p>
+            <strong>错！</strong>在下方的交互甘特图中亲眼验证一下：在相同 $(P, M)$ 下，<strong>1F1B 与 GPipe 的总耗时 $(M + P - 1)(F + B)$ 和气泡率 $\frac{P-1}{P-1+M}$ 完全一模一样！</strong>
+            1F1B 真正的必杀技是<strong>把峰值在途激活显存从 GPipe 的 $O(M)$ 彻底解耦降为 $O(P)$</strong>（Stage $s$ 最多只同时存 $P - s$ 份激活，Stage 0 最多 $P$ 份）。正因如此，工程上才敢放心把 $M$ 拉大到 $4P$–$8P$ 来压榨气泡！（更前沿的 <em>Interleaved 1F1B</em> 通过每卡放 $v$ 个虚拟阶段把气泡再除以 $v$，而 <em>Zero-Bubble / DualPipe</em> 则把反向进一步拆成输入梯度 $B_x$ 与权重梯度 $B_w$，把 $B_w$ 填进气泡缝隙逼近零气泡。）
+          </p>
+        </div>
+
+        <!-- Interactive Viz 9A: 3D Parallelism Explorer -->
+        <div class="viz-card" id="viz-parallel">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 9A</span>
+              <h3 class="viz-title">3D 并行显存分片、集合通信与流水线 Bubble 模拟器</h3>
+            </div>
+            <p class="viz-subtitle">切换 4 种并行范式并调整 GPU 数 $W$（或阶段数 $P$）与微批次数 $M$，直观对比单卡显存布局、通信原语与 GPipe/1F1B 甘特图。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn active" data-par-mode="ddp" type="button">DDP</button>
+              <button class="viz-btn" data-par-mode="fsdp" type="button">FSDP / ZeRO-3</button>
+              <button class="viz-btn" data-par-mode="tp" type="button">Tensor Parallel</button>
+              <button class="viz-btn" data-par-mode="pp" type="button">Pipeline (GPipe vs 1F1B)</button>
+            </div>
+            <div class="viz-control">
+              <label>GPU 数 $W$</label>
+              <div class="viz-btn-group">
+                <button class="viz-btn" data-par-w="2" type="button">2</button>
+                <button class="viz-btn active" data-par-w="4" type="button">4</button>
+                <button class="viz-btn" data-par-w="8" type="button">8</button>
+              </div>
+            </div>
+            <div class="viz-control" id="par-m-wrap" style="display:none;">
+              <label for="par-m">Microbatches $M$</label>
+              <input id="par-m" type="range" min="4" max="16" step="1" value="8">
+              <span class="viz-val" id="par-m-val">8</span>
+            </div>
+            <button class="viz-btn" id="par-anim" type="button" style="margin-left:auto;">▶ 演示通信/流水线</button>
+          </div>
+          <div class="viz-stage">
+            <canvas id="par-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label" id="par-ml-1">7B 单卡常驻态 (16P)</div>
+              <div class="viz-metric-value coral" id="par-mv-1">112.0 GB</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label" id="par-ml-2">每步梯度通信量</div>
+              <div class="viz-metric-value accent" id="par-mv-2">21.0 GB/卡</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label" id="par-ml-3">通信公式</div>
+              <div class="viz-metric-value" id="par-mv-3">2(W-1)/W · 2P</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label" id="par-ml-4">最佳适用域</div>
+              <div class="viz-metric-value teal" id="par-mv-4">跨机 / 机内</div>
+            </div>
+          </div>
+        </div>
+
+        <h3>3D 并行组合铁律：按通信密度映射到物理拓扑</h3>
+        <p>
+          把千卡集群抽象成一个三维设备网格 $\text{WorldSize} = \text{TP} \times \text{PP} \times \text{DP(FSDP)}$（例如训练 Llama-3 级别的 1,024 卡 = $\text{TP } 8 \times \text{PP } 8 \times \text{FSDP } 16$）。依据排序不等式（将最大暴露通信量分配给最高带宽链路），几乎所有现代大模型训练系统都遵循同一套<strong>由内向外的黄金映射顺序</strong>：
+        </p>
+        <ol>
+          <li><strong>最内层（机内 NVLink 4 · 450 GB/s）→ Tensor Parallel（通常 TP = 4 或 8）</strong>：通信最频繁且阻塞关键路径，死守高速 NVSwitch 域内。</li>
+          <li><strong>中间层（跨机 InfiniBand · 50 GB/s）→ Pipeline Parallel（如 PP = 4–16）</strong>：只传递极轻量的边界激活 P2P 流量，对跨机带宽极度友好。</li>
+          <li><strong>最外层（跨机/跨机架 InfiniBand）→ FSDP / DP</strong>：靠大 Global Batch 下的异步预取与梯度桶重叠，把大体积的权重/梯度同步尽可能藏在计算背后！</li>
+        </ol>
+
+        <h2 id="hands-on-code">5. 原生 PyTorch 实操：Megatron TP、FSDP 分片与通信账本验证</h2>
+        <p>
+          没有多卡集群也能彻底验证分布式并行的数学精确性！完整脚本 <a href="code/ch09_parallelism_sim.py"><code>code/ch09_parallelism_sim.py</code></a> 在单机 CPU 上用原生 PyTorch <code>autograd.Function</code> 精确模拟了 4 张 GPU：(1) 完整实现 Megatron 的 <code>ColumnParallel → GeLU → RowParallel</code> 与共轭算子 $(f, g)$，校验前向输出与<strong>所有参数及输入梯度</strong>与单卡基线严格一致（误差 $\lt 10^{-6}$）；(2) 实现 FSDP / ZeRO-3 的 <code>AllGather → Compute → ReduceScatter → 本地分片 AdamW</code> 全生命周期；(3) 现场计算 TP 机内 vs 跨机通信比、Ring AllReduce 耗时与 Pipeline 气泡表。
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>Python · code/ch09_parallelism_sim.py（Megatron 共轭算子 f/g 与 Column→Row TP 核心代码）</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">import torch
+import torch.nn.functional as F
+
+class SimulatedAllReduce(torch.autograd.Function):
+    """算子 g：前向把 W 张卡的局部矩阵乘结果求和 (AllReduce)，反向恒等透传上游梯度。"""
+    @staticmethod
+    def forward(ctx, *shards):
+        ctx.num_shards = len(shards)
+        return sum(shards)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return tuple(grad_output for _ in range(ctx.num_shards))
+
+class SimulatedCopyToTP(torch.autograd.Function):
+    """算子 f：前向将输入 X 广播给 W 张卡 (零通信)，反向执行 AllReduce 汇总 dX！"""
+    @staticmethod
+    def forward(ctx, x, world_size):
+        return tuple(x.clone() for _ in range(world_size))
+
+    @staticmethod
+    def backward(ctx, *grad_shards):
+        return sum(grad_shards), None
+
+# ColumnParallel(切 W1 输出维) -&gt; 本地 GeLU(零通信) -&gt; RowParallel(切 W2 输入维) -&gt; 仅 1 次 AllReduce
+x_replicas = SimulatedCopyToTP.apply(X_tp, W)
+partial_outs = []
+for r in range(W):
+    h_r = F.gelu(F.linear(x_replicas[r], W1_shards[r], b1_shards[r]))  # [B, T, D_ff/W]
+    partial_outs.append(F.linear(h_r, W2_shards[r], bias=None))        # [B, T, D]
+Y_tp = SimulatedAllReduce.apply(*partial_outs) + b2_full               # bias 仅在同步后加一次</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · uv run --no-project --python 3.12 --with torch python llm-book/code/ch09_parallelism_sim.py</span>
+            <pre>=== 1. Megatron Column -&gt; GeLU -&gt; Row Tensor Parallel (W=4 模拟验证) ===
+前向输出最大误差 Max |Y_tp - Y_ref|     = 4.17e-07
+输入梯度最大误差 Max |dX_tp - dX_ref|   = 4.47e-07  (验证算子 f 反向 AllReduce)
+W1 梯度最大误差  Max |dW1_tp - dW1_ref| = 0.00e+00
+W2 梯度最大误差  Max |dW2_tp - dW2_ref| = 0.00e+00
+b2 梯度最大误差  Max |db2_tp - db2_ref| = 0.00e+00
+每张卡持有 MLP 权重比例: 1/4 (25.0%) | 前向仅 1 次 AllReduce (6144 B/rank in BF16)
+
+=== 2. FSDP / ZeRO-3 全分片状态机模拟 (W=4 Ranks) ===
+单步 AdamW 更新后权重最大误差 Max |W_fsdp - W_base| = 5.96e-08
+单卡常驻训练态 (16 B/param): DDP = 65,536 B | FSDP(W=4) = 16,384 B (严格 1/4)
+
+=== 3. 集合通信带宽、TP 通信占比与 Pipeline Bubble 定量对比 ===
+--- (a) Tensor Parallel (t=8) 通信时间 / 计算时间比 rho_TP ---
+  机内 NVLink 4 (单向 450 GB/s)          -&gt; rho_TP =  0.34x  [可高效并行 (NVLink 域内)]
+  跨机 IB NDR 400G (单向 50 GB/s)        -&gt; rho_TP =  3.06x  [严重阻塞 (禁止跨机 TP!)]
+
+--- (b) Ring AllReduce (S=14 GB, 7B BF16 梯度) 理论通信耗时 ---
+  W= 8 GPUs (@ 450 GB/s): 系数 2(W-1)/W = 1.7500 | 耗时 =   54.4 ms
+  W=64 GPUs (@  50 GB/s): 系数 2(W-1)/W = 1.9688 | 耗时 =  551.2 ms
+
+--- (c) Pipeline Parallelism: GPipe vs 1F1B 气泡与激活显存 ---
+Stages P | Microbatch M | Bubble (P-1)/(P-1+M) |     GPipe 峰值激活 | 1F1B 峰值激活
+----------------------------------------------------------------------------
+       4 |            4 |                42.9% |     4 份 (O(M)) | 4 份 (O(P))
+       4 |            8 |                27.3% |     8 份 (O(M)) | 4 份 (O(P))
+       4 |           16 |                15.8% |    16 份 (O(M)) | 4 份 (O(P))
+       8 |           32 |                17.9% |    32 份 (O(M)) | 8 份 (O(P))
+</pre>
+          </div>
+        </div>
+
+        <p>
+          回头看一眼第 1、2 节的校验数字：Megatron TP 的前向与全部权重/输入梯度最大偏差低至 <code>4.47e-07</code>，FSDP 走完完整的一步分片 AdamW 更新后拼接回来的权重与单卡基线误差仅有 <code>5.96e-08</code>！分布式训练没有任何黑魔法——它就是把线性代数与状态机严格无损地拆解到多张加速卡上。
+        </p>
+
+        <h2 id="quiz">6. 本章自检题</h2>
+        <div class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 在 Megatron-LM 的 MLP 张量并行（ColumnParallel → GeLU → RowParallel）中，如果反向传播忘记在入口算子 $f$ 处对 $\partial L / \partial X$ 做 AllReduce，会发生什么现象？</summary>
+            <div class="quiz-answer">
+              <p>
+                因为输入张量 $X$ 在前向时被复制并同时送入了所有 $t$ 张 GPU 的独立计算分支，总损失对 $X$ 的完整梯度应当是 $t$ 张卡各自反传回来的局部输入梯度之和：$\frac{\partial L}{\partial X} = \sum_{r=0}^{t-1} \frac{\partial L}{\partial X_r}$。
+              </p>
+              <p>
+                如果漏掉算子 $f$ 的反向 <code>AllReduce</code>，每张卡往下游前一层传回去的仅仅是自己那 $1/t$ 分支贡献的局部偏导，<strong>缺失了其余 $t - 1$ 张卡的梯度项</strong>！结果不仅前一层权重梯度严重错误（大约只有真实梯度的 $1/t$ 且方向偏斜），而且 $t$ 张卡上的上游副本梯度从此分道扬镳，整个训练会迅速发散崩溃。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2. 有工程师提议：“我们有 2 台 8×H100 节点，想把 70B 模型的 Tensor Parallel 设成 TP=16 跨两台机器跑，同时把 Batch Size 拉大 4 倍来隐藏跨机 InfiniBand 通信延迟。” 请用定量公式指出该方案的致命缺陷。</summary>
+            <div class="quiz-answer">
+              <p><strong>拉大 Batch Size 完全救不了跨机 TP！</strong></p>
+              <p>
+                在 TP 中，每层的计算量（$6 b s P_L / t$）与需要 AllReduce 的激活张量体积（$8\frac{t-1}{t} b s d e$）<strong>同时与 Batch Size $b$ 成正比</strong>，相除后 $b$ 被彻底消去：
+                $$\rho_{\text{TP}} = \frac{4}{3} \frac{(t - 1)\, d\, e\, (\eta F)}{P_L\, \beta}$$
+                跨两台节点后，TP 的通信瓶颈瞬间从机内 NVLink 4（450 GB/s）跌落 9 倍至跨机 IB NDR（50 GB/s），同时 $t - 1$ 从 7 翻倍到 15，导致 $\rho_{\text{TP}}$ 暴增约 <strong>19 倍</strong>！正确架构应是 <strong>机内 TP=8 × 跨机 PP=2（或 FSDP=2）</strong>，让高频率阻塞通信留在 NVLink 内，跨机只跑低流量的 PP 激活点对点传输或可重叠的 FSDP 同步。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3. 在 $P = 8$ 阶段的流水线并行中，为了让 Bubble 率控制在 20% 以内，你把微批次数设为 $M = 32$。对比 GPipe 和 1F1B 两种调度，两者的气泡率分别是多少？Stage 0 的峰值激活显存相差几倍？</summary>
+            <div class="quiz-answer">
+              <p>
+                <strong>1. 气泡率完全相同</strong>：无论是 GPipe 还是 1F1B，气泡率公式均为
+                $$\frac{P - 1}{P - 1 + M} = \frac{8 - 1}{8 - 1 + 32} = \frac{7}{39} \approx \mathbf{17.9\%}$$
+                <strong>2. 峰值激活显存相差整整 4 倍！</strong>
+                GPipe 必须等全部 $M = 32$ 个 Forward 跑完才开始第一个 Backward，因此 Stage 0 峰值必须同时缓存 <strong>32 份</strong>微批次的激活；而 1F1B 在 Stage 0 预热完 $P = 8$ 个微批次后就进入一前一后稳态，每完成 1 个 Backward 立刻释放 1 份激活，峰值永远不超过 <strong>8 份</strong>（$32 / 8 = \mathbf{4\times}$ 显存节省）！
+              </p>
+            </div>
+          </details>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

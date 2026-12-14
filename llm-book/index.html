@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>面向系统工程师的 LLM 原理与实践 · LLM Systems</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-index.js"></script>
+</head>
+<body data-chapter="index">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">面向系统工程师的 LLM 原理与实践</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <section class="hero-banner">
+          <div class="chapter-kicker">Systems Programming → Modern LLM Stack</div>
+          <h1>面向系统工程师的 LLM 原理与实践</h1>
+          <p class="chapter-lead">
+            专为具备 <strong>System Programming</strong> 背景、<strong>零机器学习基础</strong>的工程师设计的精简交互式教材。
+            以 <em>Dive into Deep Learning (D2L)</em> 为蓝本大幅裁剪无关广度，直奔 <strong>Transformer 与现代 LLM 全栈</strong>：
+            用内存布局、计算图、Roofline、集合通信与虚拟内存分页的语言，带你从零手写 Mini-GPT，一路打通分布式训练与生产级 Serving 系统。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">📚 12 章 · 共约 9 小时</span>
+            <span class="meta-pill">⏱ 每章 35–60 分钟</span>
+            <span class="meta-pill">🐍 100% 原生 PyTorch（无黑盒封装）</span>
+            <span class="meta-pill">⚡ 20+ 交互式可视化实验</span>
+          </div>
+          <div class="hero-actions">
+            <a class="btn-cta" href="ch01.html">开始第 1 章：Tensor 内存布局 →</a>
+            <a class="btn-secondary" href="#curriculum">浏览完整 12 章路线图</a>
+          </div>
+        </section>
+
+        <h2 id="why-this-book">为什么这样裁剪与重构？</h2>
+        <p>
+          传统深度学习教材往往从线性回归、SVM、卷积神经网络（CNN）、循环神经网络（RNN）、GAN 一路铺陈几百页，对只想攻克大语言模型（LLM）的系统工程师而言，前 70% 的内容既冗长又脱离今天的工程现实。
+        </p>
+        <p>
+          本教材站在系统工程师已经掌握的知识高地上反推——你早已熟悉 <strong>Stride / 缓存局部性 / SIMD / DAG 编译器 / 带宽墙 / Ring AllReduce / OS 虚拟内存分页</strong>。当我们用这些心智模型重新诠释 LLM，原本神秘的算法瞬间变成清晰的工程权衡：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>LLM 核心概念</th>
+                <th>系统编程对应心智模型</th>
+                <th>所在章节</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>Tensor</code> View / Transpose / Broadcast</td>
+                <td>多维数组指针 + <code>stride</code> 步长描述符（零拷贝视图）</td>
+                <td><a href="ch01.html">第 1 章</a></td>
+              </tr>
+              <tr>
+                <td><code>Autograd</code> &amp; Backpropagation</td>
+                <td>动态 DAG 计算图录制 + 拓扑逆序求导传递</td>
+                <td><a href="ch02.html">第 2 章</a></td>
+              </tr>
+              <tr>
+                <td><code>BPE Tokenizer</code> &amp; <code>Embedding</code></td>
+                <td>贪心字节对字典压缩 + $O(1)$ 数组索引查表</td>
+                <td><a href="ch04.html">第 4 章</a></td>
+              </tr>
+              <tr>
+                <td><code>Self-Attention</code> (Q/K/V)</td>
+                <td>可微分软哈希表（Soft HashMap）加权检索</td>
+                <td><a href="ch05.html">第 5 章</a></td>
+              </tr>
+              <tr>
+                <td><code>FlashAttention</code></td>
+                <td>Cache-Aware 分块（Tiling）与算子融合，绕开 HBM 带宽墙</td>
+                <td><a href="ch07.html">第 7 章</a></td>
+              </tr>
+              <tr>
+                <td><code>FSDP / Tensor Parallel / Pipeline</code></td>
+                <td>分片状态机 + NVLink/IB 拓扑感知的集合通信重叠</td>
+                <td><a href="ch09.html">第 9 章</a></td>
+              </tr>
+              <tr>
+                <td><code>Speculative Decoding</code></td>
+                <td>CPU 分支预测与乱序验证（零损加速串行 Decode）</td>
+                <td><a href="ch11.html">第 11 章</a></td>
+              </tr>
+              <tr>
+                <td><code>PagedAttention</code> &amp; <code>Prefix Caching</code></td>
+                <td>OS 虚拟内存分页、Page Table 与 Copy-on-Write 共享页</td>
+                <td><a href="ch12.html">第 12 章</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="roadmap-viz">交互式知识依赖图谱</h2>
+        <p>将鼠标悬停在任意章节节点上，查看其前置依赖链与核心系统概念；点击节点直接跳转阅读。</p>
+
+        <div class="viz-card">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互路线图</span>
+              <h3 class="viz-title">12 章知识演进与系统能力图谱</h3>
+            </div>
+            <p class="viz-subtitle">悬停高亮前置/后续依赖链路，点击章节节点直接进入学习。</p>
+          </div>
+          <div class="viz-stage">
+            <div id="roadmap-svg-host"></div>
+          </div>
+          <div class="viz-metrics" id="roadmap-info">
+            <div class="viz-metric">
+              <div class="viz-metric-label">当前聚焦</div>
+              <div class="viz-metric-value accent" id="rm-title">全部 12 章</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">预计耗时</div>
+              <div class="viz-metric-value" id="rm-time">~9 小时</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">核心实操脚本</div>
+              <div class="viz-metric-value teal" id="rm-code">code/ch01–ch12.py</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="curriculum">完整章节目录（共 4 篇 12 章）</h2>
+
+        <h3>Part I · 计算与学习基础（约 2 小时）</h3>
+        <div class="syllabus-grid">
+          <a class="syllabus-card" href="ch01.html">
+            <div class="syllabus-card-top"><span>CH 01</span><span class="syllabus-card-time">⏱ 35 min</span></div>
+            <h3>Tensor 内存布局与向量化</h3>
+            <p>Stride 步长、零拷贝 View、Broadcasting、FP32/FP16/BF16 位布局与 GPU SIMD 执行模型。</p>
+            <div class="syllabus-viz-tag">⚡ Stride 内存映射器 · IEEE 浮点位检视器</div>
+          </a>
+          <a class="syllabus-card" href="ch02.html">
+            <div class="syllabus-card-top"><span>CH 02</span><span class="syllabus-card-time">⏱ 45 min</span></div>
+            <h3>Autograd 计算图与 AdamW</h3>
+            <p>反向传播作为 DAG 拓扑求导、训练显存账本、SGD → Momentum → AdamW 与 Cosine 调度。</p>
+            <div class="syllabus-viz-tag">⚡ 计算图前反向步进器 · 2D 优化器轨迹对比</div>
+          </a>
+          <a class="syllabus-card" href="ch03.html">
+            <div class="syllabus-card-top"><span>CH 03</span><span class="syllabus-card-time">⏱ 40 min</span></div>
+            <h3>Linear、MLP、Softmax 与归一化</h3>
+            <p>GEMM、SwiGLU 非线性、数值稳定 Softmax/Cross-Entropy、残差总线与 RMSNorm。</p>
+            <div class="syllabus-viz-tag">⚡ Softmax 温度与熵实验 · 深层梯度流模拟</div>
+          </a>
+        </div>
+
+        <h3>Part II · Transformer 与 LLM 核心（约 2.5 小时）</h3>
+        <div class="syllabus-grid">
+          <a class="syllabus-card" href="ch04.html">
+            <div class="syllabus-card-top"><span>CH 04</span><span class="syllabus-card-time">⏱ 40 min</span></div>
+            <h3>语言建模、BPE 与 Decoding</h3>
+            <p>Next-Token Prediction、Byte-Pair Encoding 压缩、Embedding 查表与 Top-k / Top-p 采样。</p>
+            <div class="syllabus-viz-tag">⚡ BPE 合并步进模拟器 · Decoding 采样器</div>
+          </a>
+          <a class="syllabus-card" href="ch05.html">
+            <div class="syllabus-card-top"><span>CH 05</span><span class="syllabus-card-time">⏱ 55 min</span></div>
+            <h3>Attention、Multi-Head 与 RoPE</h3>
+            <p>Q/K/V 软哈希表、$\sqrt{d_k}$ 缩放、Causal Mask、多头并行与 RoPE 旋转位置编码。</p>
+            <div class="syllabus-viz-tag">⚡ 交互式因果注意力矩阵 · RoPE 2D 旋转器</div>
+          </a>
+          <a class="syllabus-card" href="ch06.html">
+            <div class="syllabus-card-top"><span>CH 06</span><span class="syllabus-card-time">⏱ 60 min</span></div>
+            <h3>现代 Transformer 与手写 Mini-GPT</h3>
+            <p>Pre-RMSNorm Decoder 组装、参数与 FLOPs 精确账本、MoE 稀疏路由与完整 Mini-GPT 训练。</p>
+            <div class="syllabus-viz-tag">⚡ Transformer Shape &amp; FLOPs 实时剖析器</div>
+          </a>
+        </div>
+
+        <h3>Part III · 硬件性能与规模化训练（约 2.5 小时）</h3>
+        <div class="syllabus-grid">
+          <a class="syllabus-card" href="ch07.html">
+            <div class="syllabus-card-top"><span>CH 07</span><span class="syllabus-card-time">⏱ 50 min</span></div>
+            <h3>GPU、Roofline 与 FlashAttention</h3>
+            <p>HBM vs SRAM 层级、算术强度与 Roofline 拐点、Online Softmax 与 FlashAttention 分块融合。</p>
+            <div class="syllabus-viz-tag">⚡ Roofline 交互计算器 · FlashAttention SRAM 分块动画</div>
+          </a>
+          <a class="syllabus-card" href="ch08.html">
+            <div class="syllabus-card-top"><span>CH 08</span><span class="syllabus-card-time">⏱ 45 min</span></div>
+            <h3>预训练工程、混合精度与 Scaling Laws</h3>
+            <p>MinHash 去重与 Packing、BF16 混合精度、Activation Checkpointing 与 Chinchilla 算力最优。</p>
+            <div class="syllabus-viz-tag">⚡ 训练显存拆解计算器 · Chinchilla 预算规划器</div>
+          </a>
+          <a class="syllabus-card" href="ch09.html">
+            <div class="syllabus-card-top"><span>CH 09</span><span class="syllabus-card-time">⏱ 55 min</span></div>
+            <h3>分布式并行：DDP、FSDP、TP 与 PP</h3>
+            <p>NVLink vs IB 带宽墙、Ring AllReduce/AllGather 原语、ZeRO/FSDP、Megatron TP 与 1F1B 流水线。</p>
+            <div class="syllabus-viz-tag">⚡ 3D 并行分片与流水线 Bubble 模拟器</div>
+          </a>
+        </div>
+
+        <h3>Part IV · 后训练与生产级 Serving（约 2.5 小时）</h3>
+        <div class="syllabus-grid">
+          <a class="syllabus-card" href="ch10.html">
+            <div class="syllabus-card-top"><span>CH 10</span><span class="syllabus-card-time">⏱ 45 min</span></div>
+            <h3>后训练与对齐：SFT、LoRA、DPO 与 RLVR</h3>
+            <p>Chat Template 与 Loss Mask、LoRA 低秩旁路与零延迟合并、DPO 隐式奖励与 RLVR 推理训练。</p>
+            <div class="syllabus-viz-tag">⚡ LoRA 低秩参数节省器 · DPO 奖励边际实验</div>
+          </a>
+          <a class="syllabus-card" href="ch11.html">
+            <div class="syllabus-card-top"><span>CH 11</span><span class="syllabus-card-time">⏱ 50 min</span></div>
+            <h3>高效推理：KV Cache、量化与投机采样</h3>
+            <p>Prefill vs Decode 瓶颈切换、KV Cache 与 GQA 压缩、INT8/INT4 量化离群值、投机采样。</p>
+            <div class="syllabus-viz-tag">⚡ KV Cache 逐 Token 增长器 · 投机采样分支预测动画</div>
+          </a>
+          <a class="syllabus-card" href="ch12.html">
+            <div class="syllabus-card-top"><span>CH 12</span><span class="syllabus-card-time">⏱ 50 min</span></div>
+            <h3>LLM Serving：Continuous Batching 与 PagedAttention</h3>
+            <p>TTFT/TPOT SLA、Iteration-Level 连续批处理、OS 分页式 KV 管理、Prefix Caching 与 PD 分离。</p>
+            <div class="syllabus-viz-tag">⚡ Static vs Continuous Batching 调度器 · PagedAttention 页表分配器</div>
+          </a>
+        </div>
+
+        <h2 id="how-to-use">阅读与实操建议</h2>
+        <div class="callout systems">
+          <div class="callout-title">🛠 本地运行随书 PyTorch 代码</div>
+          <p>
+            每章都附带一份<strong>零第三方黑盒封装</strong>的原生 PyTorch 脚本位于 <code>code/</code> 目录，全部在 CPU / Apple Silicon 上数秒内可运行：
+          </p>
+        </div>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>Terminal · 运行随书示例 &amp; 启动本地阅读服务</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code># 1. 本地启动 HTTP 静态服务阅读本教材（也可直接双击打开 index.html）
+python3 -m http.server 8080 -d llm-book
+
+# 2. 运行任意一章的原生 PyTorch 脚本（无需 GPU）
+uv run --no-project --with torch python llm-book/code/ch06_mini_gpt.py</code></pre>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

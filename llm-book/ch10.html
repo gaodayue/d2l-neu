@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 10 章 · 后训练与对齐：SFT、LoRA、DPO 与 RLVR · LLM Systems</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch10.js"></script>
+</head>
+<body data-chapter="ch10">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 10 章 · 后训练与对齐</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part IV · 后训练与生产级 Serving · Chapter 10</div>
+          <h1>后训练与对齐：SFT、LoRA、DPO 与 RLVR</h1>
+          <p class="chapter-lead">
+            预训练结束后的 Base Model 只是一个冷冰冰的“互联网文本续写器”——你问它怎么查看 Linux 内存，它可能会顺手补全出另外三个类似的问题。本章拆解从 Base Model 演进为可用助手与深度推理模型的完整 <strong>Post-Training</strong> 流水线：如何用 <strong>Chat Template</strong> 与 <strong>Loss Mask</strong> 确立对话协议，如何用 <strong>LoRA / QLoRA</strong> 以 1% 参数完成低显存热插拔微调并实现零延迟权重合并，以及如何通过 <strong>DPO</strong> 与 <strong>RLVR / GRPO</strong> 把人类偏好与可验证推理注入模型。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 45 min</span>
+            <span class="meta-pill">🐍 随书脚本 <code>code/ch10_lora_dpo.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式可视化实验</span>
+            <span class="meta-pill">🎯 前置依赖：第 6、8 章</span>
+          </div>
+        </header>
+
+        <h2 id="from-base-to-assistant">10.1 从预训练基座到对话助手：Post-Training 的系统定位</h2>
+        <p>
+          经过第 8–9 章的大规模预训练，模型已经在万亿级 Token 上学到了语言语法、世界知识与代码结构。但站在系统工程师的视角，预训练模型（Base Model）就像一台只烧录了内核镜像、却没有任何 <strong>ABI / RPC 协议定义</strong> 的裸机：你把一段字符串丢进 <code>forward()</code>，模型只知道做无差别的 Next-Token Prediction，根本不知道哪里是用户指令、哪里轮到自己作答、以及什么时候应当输出停机信号。
+        </p>
+        <p>
+          <strong>Post-Training（后训练）</strong> 的本质不是从零灌输海量新知识，而是用相对极少的算力预算（通常仅占预训练总 FLOPs 的 $1\% \sim 5\%$），把基座模型潜藏的能力重新塑形为安全、听话、可停止、会反思的交互式系统。现代 LLM 后训练流水线由三个层次递进的阶段构成：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>后训练阶段</th>
+                <th>数据形态与监督信号</th>
+                <th>核心工程目标</th>
+                <th>代表算法</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>SFT（有监督微调）</strong></td>
+                <td>高质量多轮对话 $(x, y)$，仅在助手回复上计算交叉熵</td>
+                <td>建立 Chat Template 序列化契约、指令遵循与停止条件</td>
+                <td>Completion-Only SFT, LoRA, QLoRA</td>
+              </tr>
+              <tr>
+                <td><strong>Preference Alignment</strong></td>
+                <td>偏好三元组 $(x, y_w, y_l)$（好回答 vs 差回答）</td>
+                <td>拉大好坏回答概率边际，抑制幻觉、啰嗦与不安全输出</td>
+                <td>RLHF (PPO), DPO, SimPO, KTO</td>
+              </tr>
+              <tr>
+                <td><strong>RLVR（可验证奖励 RL）</strong></td>
+                <td>提示词 $x$ + 自动化确定性校验器（单测、数学符号等价）</td>
+                <td>激励长链条思考（Test-Time Compute）与自我纠错能力</td>
+                <td>GRPO, Dr. GRPO, DAPO</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="sft-template-mask">10.2 SFT：Chat Template 序列化契约与 Loss Mask</h2>
+        <p>
+          有监督微调（<strong>SFT</strong>, Supervised Fine-Tuning）在数学上与预训练使用完全相同的自回归交叉熵损失，但它在<strong>数据协议</strong>与<strong>损失掩码</strong>上有着严格的工程不变量。
+        </p>
+
+        <h3>Chat Template 就是模型二进制接口的一部分</h3>
+        <p>
+          多轮对话在进入 Tokenizer 之前，必须通过确定性的 <strong>Chat Template</strong>（如 ChatML 格式）序列化为一维 Token 流，由词表中预留的特殊控制符（Special Tokens）切分角色边界：
+        </p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>ChatML 序列化协议示例</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code>&lt;|im_start|&gt;user\n如何查看 Linux 内存?&lt;|im_end|&gt;\n&lt;|im_start|&gt;assistant\n使用 free -h 命令。&lt;|im_end|&gt;</code></pre>
+        </div>
+        <p>
+          这里必须满足一条铁律——<strong>前缀不变式（Prefix Invariant）</strong>：在推理期发送给模型的 Prompt（带 <code>add_generation_prompt=True</code>，即以 <code>&lt;|im_start|&gt;assistant\n</code> 结尾），必须与训练期同一轮对话序列化结果的对应前缀<strong>逐 Token 完全一致</strong>。很多线上服务出现“微调后模型胡言乱语”或“复读用户问题”，罪魁祸首往往是训练和推理使用了两套略有差异的换行符或 BPE 边界切分（例如把 Prompt 和 Response 分开 tokenize 再拼接，导致交界处的 <code>\n</code> 被合并成不同 Token ID）。
+        </p>
+
+        <h3>Completion-Only Loss Mask 与微批归一化陷阱</h3>
+        <p>
+          如果我们对整条对话序列都计算交叉熵，模型就会被迫把大量容量浪费在“预测用户接下来会怎么提问”上。标准做法是引入 <strong>Loss Mask</strong>：构造与 <code>input_ids</code> 等长的 <code>labels</code> 张量，将所有 <code>system</code>、<code>user</code> 以及角色头 <code>&lt;|im_start|&gt;assistant\n</code> 对应的标签置为 <code>ignore_index = -100</code>，<strong>只对助手回复正文以及结尾的 <code>&lt;|im_end|&gt;</code> 计算损失</strong>。
+        </p>
+        <div class="callout warning">
+          <div class="callout-title">⚠ 两个静默破坏 SFT 效果的系统工程陷阱</div>
+          <ul>
+            <li><strong>漏掉或过度监督终止符：</strong>如果把 <code>&lt;|im_end|&gt;</code> 也 Mask 掉了，模型永远学不会在回答完毕时停下来，推理时会一路生成到 <code>max_tokens</code> 上限；反之，如果错误地把 <code>&lt;|im_end|&gt;</code> 之后的换行符也纳入监督，模型会在输出结束符后继续自言自语。</li>
+            <li><strong>梯度累积中的 Mean-of-Means 偏差：</strong>假设一个逻辑 Batch 拆成 $K$ 个 Micro-Batch，第 $k$ 个 Micro-Batch 包含 $n_k$ 个有效监督 Token，总数为 $N = \sum_{k=1}^{K} n_k$。若直接对每个 Micro-Batch 调用默认 <code>reduction="mean"</code> 再除以 $K$，得到的损失是
+            $$L' = \frac{1}{K}\sum_{k=1}^{K} \frac{1}{n_k}\sum_{i=1}^{n_k} \ell_{ki} \neq \frac{1}{N}\sum_{k=1}^{K}\sum_{i=1}^{n_k} \ell_{ki} = L_{\text{exact}}.$$
+            当两个 Micro-Batch 分别只有 $10$ 个和 $90$ 个助手 Token 时，短样本的每个 Token 梯度权重会被错误放大 $N / (K n_1) = 100 / 20 = 5.0\times$！工业级训练框架（如 FSDP + Packing）必须先跨微批累加有效 Token 数 $N$，再用 <code>reduction="sum"</code> 除以全局 $N$。</li>
+          </ul>
+        </div>
+
+        <h2 id="lora-qlora">10.3 LoRA 与 QLoRA：低秩旁路、显存账本与零延迟合并</h2>
+        <p>
+          回到第 8 章算过的显存账本：对一个 70B 参数的模型执行 BF16 全量微调，仅静态状态（BF16 权重 2B + BF16 梯度 2B + FP32 AdamW 主权重与一二阶矩 12B，合计 16 字节/参数）就需要 $70 \times 16 \approx 1.12\text{ TB}$ 显存——这至少需要两台满配 8×80GB H100 节点。而绝大多数下游微调任务只需要调整模型在特定子空间上的行为。
+        </p>
+
+        <h3>Low-Rank Adaptation（低秩适配）的数学与系统设计</h3>
+        <p>
+          <strong>LoRA</strong>（Hu et al., 2021）基于一个关键经验发现：微调过程中权重矩阵的增量 $\Delta W = W_{\text{ft}} - W_0 \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ 的奇异值衰减极快，具有很低的<strong>内在秩（Intrinsic Rank）</strong>。因此我们完全可以冻结庞大的预训练基础权重 $W_0$，在旁边并联两条极细的低秩矩阵 $A \in \mathbb{R}^{r \times d_{\text{in}}}$ 与 $B \in \mathbb{R}^{d_{\text{out}} \times r}$（其中 $r \ll \min(d_{\text{in}}, d_{\text{out}})$）：
+        </p>
+        $$h = W_0 x + \frac{\alpha}{r}\, B (A x), \qquad W_0 \text{ 冻结},\quad A \sim \mathcal{U}_{\text{Kaiming}},\quad B = \mathbf{0}.$$
+        <p>
+          注意这几个极具巧思的工程细节：
+        </p>
+        <ul>
+          <li><strong>零扰动冷启动（$B = \mathbf{0}$）：</strong>训练第 0 步时 $\Delta W = BA = \mathbf{0}$，模型前向输出与原始预训练模型<strong>比特级完全一致</strong>；同时 $A$ 非零保证了反向传播第一步 $B$ 就能收到非零梯度 $\frac{\partial \mathcal{L}}{\partial B} = \frac{\alpha}{r} g (Ax)^\top$。</li>
+          <li><strong>避免物化稠密增量：</strong>训练前向严格按照结合律计算 $B(Ax)$ 而非 $(BA)x$。先将 $d_{\text{in}}$ 维输入压缩至 $r$ 维瓶颈，再升回 $d_{\text{out}}$ 维，FLOPs 从 $2 d_{\text{out}} d_{\text{in}}$ 骤降至 $2 r(d_{\text{in}} + d_{\text{out}})$。</li>
+          <li><strong>离线零延迟合并（<code>merge_weights</code>）：</strong>由于矩阵乘法满足分配律，微调完成后只需离线执行一次原地加法 $W' \leftarrow W_0 + \frac{\alpha}{r} BA$（建议在 FP32 中合并后再转回 BF16，避免极小增量被 BF16 的 ULP 截断），推理部署时完全退化为单个原生 <code>nn.Linear</code>，<strong>零额外计算开销、零额外延迟</strong>！</li>
+          <li><strong>多租户热插拔：</strong>在 Serving 系统中，一套冻结的 BF16 基座权重可以被几十个不同业务的 LoRA 适配器（每个仅数十 MB）同时共享，甚至在推理时临时禁用 LoRA（<code>lora_disabled</code>）即可零显存开销地还原出 DPO 所需的参考模型 $\pi_{\text{ref}}$。</li>
+        </ul>
+
+        <div class="callout systems">
+          <div class="callout-title">🔧 系统视角：QLoRA 如何把 8B/70B 微调塞进单张消费级 GPU？</div>
+          <p>
+            LoRA 消灭了 98%+ 的梯度与 AdamW 优化器状态，但冻结的 BF16 权重本身仍占 2 字节/参数（70B 需 140 GB）。<strong>QLoRA</strong>（Dettmers et al., 2023）更进一步：将只读的冻结基座 $W_0$ 以 <strong>NF4（4-bit NormalFloat）</strong> 分块压缩存储——它的 16 个量化码点按标准正态分布的等概率分位数排布，比均匀 INT4 更贴合神经网络权重的钟形分布；再通过<strong>双重量化（Double Quantization）</strong> 把每 64 个权重附带的 FP32 缩放因子本身量化为 8-bit，把平均存储开销压到仅 <strong>4.127 bit/参数</strong>。前向/反向执行 MatMul 时，自定义 Autograd 算子在寄存器或 SRAM 中即时反量化分块 $W_0$ 到 BF16 参与乘加，且<strong>绝不缓存反量化后的完整权重</strong>；梯度只流向 FP32/BF16 的极小 LoRA 适配器 $A, B$。再配合将 AdamW 优化器状态在显存紧张时异步换出到 CPU 内存的 <strong>Paged Optimizer</strong>（基于 CUDA Unified Memory），单张 16–24 GB 显卡也能微调 8B–14B 模型。
+          </p>
+        </div>
+
+        <!-- Viz 10A -->
+        <div class="viz-card" id="viz-lora">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 10A</span>
+              <h3 class="viz-title">LoRA 低秩分解几何与训练显存账本</h3>
+            </div>
+            <p class="viz-subtitle">切换隐藏维度 $d$ 与秩 $r$，观察冻结矩阵 $W_0$ 与低秩适配器 $A, B$ 的参数压缩比、AdamW 优化器状态节省，以及点击体验 <code>merge_weights()</code> 零延迟合并。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label>隐藏维 d</label>
+              <div class="viz-btn-group">
+                <button class="viz-btn" type="button" data-lora-d="1024">1024</button>
+                <button class="viz-btn" type="button" data-lora-d="2048">2048</button>
+                <button class="viz-btn active" type="button" data-lora-d="4096">4096</button>
+                <button class="viz-btn" type="button" data-lora-d="8192">8192</button>
+              </div>
+            </div>
+            <div class="viz-control">
+              <label for="lora-r-slider">秩 r</label>
+              <input id="lora-r-slider" type="range" min="1" max="64" step="1" value="16">
+              <span class="viz-val" id="lora-r-val">16</span>
+            </div>
+            <button class="viz-btn" id="lora-merge-btn" type="button">模拟 merge_weights() 零延迟合并</button>
+          </div>
+          <div class="viz-stage">
+            <canvas id="lora-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">Trainable Params (每层)</div>
+              <div class="viz-metric-value accent" id="lora-m-trainable">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Compression Ratio</div>
+              <div class="viz-metric-value teal" id="lora-m-compress">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Optimizer State Savings</div>
+              <div class="viz-metric-value teal" id="lora-m-optsave">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Inference Overhead</div>
+              <div class="viz-metric-value" id="lora-m-overhead">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="rlhf-to-dpo">10.4 偏好对齐：从 RLHF / PPO 到 DPO 隐式奖励</h2>
+        <p>
+          SFT 属于模仿学习（Behaviour Cloning）：它只告诉模型“什么是好回答”，却从未明确惩罚“模型自己容易犯的坏回答”。为了让模型在面对模棱两可、易产生幻觉或安全风险的提示词时做出符合人类偏好的选择，我们需要引入<strong>对比反馈</strong>：给定同一提示词 $x$，人类或强模型标注出更优回答 $y_w$（chosen）与更差回答 $y_l$（rejected）。
+        </p>
+
+        <h3>传统 RLHF (PPO) 的系统复杂性</h3>
+        <p>
+          经典 InstructGPT 路线采用两阶段 <strong>RLHF + PPO</strong>：先用偏好对训练一个独立的 Reward Model $r_\phi(x, y)$，再用强化学习算法 PPO 优化策略 $\pi_\theta$ 以最大化带 KL 散度惩罚的期望奖励：
+        </p>
+        $$\max_{\pi_\theta} \; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot|x)}\!\left[r_\phi(x, y) - \beta \, \log\frac{\pi_\theta(y|x)}{\pi_{\text{ref}}(y|x)}\right].$$
+        <p>
+          其中 $\beta \gt 0$ 控制策略偏离 SFT 参考模型 $\pi_{\text{ref}}$ 的惩罚力度，防止模型靠“钻 Reward Model 漏洞”（Reward Hacking）输出无意义高分废话。然而在系统部署上，PPO 同时需要在显存中维护 <strong>4 个大模型副本</strong>（Policy、Reference、Reward Model、Value Critic），并反复在“在线采样 Rollout”与“反向更新”之间同步权重，调参极其脆弱。
+        </p>
+
+        <h3>DPO：把强化学习闭式化简为一步分类损失</h3>
+        <p>
+          <strong>DPO（Direct Preference Optimization）</strong>（Rafailov et al., 2023）做出了一个惊艳的代数发现：上述 KL 正则化目标存在唯一的解析最优策略 $\pi^*(y|x) \propto \pi_{\text{ref}}(y|x)\exp\!\big(\frac{1}{\beta}r(x,y)\big)$。反解这个方程，可以把奖励函数直接写成策略与参考模型的<strong>对数概率比</strong>：
+        </p>
+        $$r(x, y) = \beta \log \frac{\pi^*(y|x)}{\pi_{\text{ref}}(y|x)} + \beta \log Z(x).$$
+        <p>
+          将它代入 Bradley-Terry 偏好模型 $P(y_w \succ y_l \mid x) = \sigma\!\big(r(x, y_w) - r(x, y_l)\big)$ 时，难以计算的配分函数 $\beta\log Z(x)$ 在相减瞬间<strong>精确抵消</strong>！令 $\Delta_w = \log\frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)}$、$\Delta_l = \log\frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}$，我们得到无需 Reward Model、无需 Value 网络、也无需在线采样的 <strong>DPO 损失函数</strong>：
+        </p>
+        $$\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x, y_w, y_l)}\!\Big[\log \sigma\!\big(\beta(\Delta_w - \Delta_l)\big)\Big].$$
+        <p>
+          对参数 $\theta$ 求梯度，立刻就能看透 DPO 的工作机理：
+        </p>
+        $$\nabla_\theta \mathcal{L}_{\text{DPO}} = -\beta \, \mathbb{E}\!\Big[\underbrace{\sigma\!\big(-\beta(\Delta_w - \Delta_l)\big)}_{\text{动态聚焦权重 } w \in (0,1)} \Big(\nabla_\theta \log \pi_\theta(y_w|x) - \nabla_\theta \log \pi_\theta(y_l|x)\Big)\Big].$$
+        <div class="callout insight">
+          <div class="callout-title">💡 直觉洞察：DPO 的自动难例挖掘与“似然偏移”陷阱</div>
+          <p>
+            当模型当前排序错误（隐式奖励边际 $u = \beta(\Delta_w - \Delta_l) \lt 0$）时，权重 $\sigma(-u) \to 1$，DPO 会集中火力拉高 $y_w$、压低 $y_l$；一旦样本已经排对（$u \gg 0$），$\sigma(-u) \to 0$，梯度自动衰减，避免过拟合。但工程实践中需注意两点：（1）序列级对数概率必须对回复 Token <strong>求和（sum）</strong>而非求均值（否则会隐式偏向短回复，那是 SimPO 等变体的不同目标）；（2）在参数共享的神经网络中，压低 $y_l$ 可能连带把语义相似的 $y_w$ 的绝对概率也一起拉低（<strong>Likelihood Displacement</strong>），只要相对边际 $\Delta_w - \Delta_l$ 增大，Loss 依然下降，因此实际训练常辅以较小的 $\beta$（$0.05 \sim 0.2$）或在线采样（Online DPO）。
+          </p>
+        </div>
+
+        <!-- Viz 10B -->
+        <div class="viz-card" id="viz-dpo">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 10B</span>
+              <h3 class="viz-title">DPO 隐式奖励边际与梯度聚焦权重实验台</h3>
+            </div>
+            <p class="viz-subtitle">拖动 $\beta$、好回答对数比 $\Delta_w$ 与差回答对数比 $\Delta_l$，直观观察 DPO 如何在错排区（$u \lt 0$）放大梯度、在对齐区（$u \gt 0$）自动收敛。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label for="dpo-beta">β</label>
+              <input id="dpo-beta" type="range" min="0.05" max="0.50" step="0.01" value="0.15">
+              <span class="viz-val" id="dpo-beta-val">0.15</span>
+            </div>
+            <div class="viz-control">
+              <label for="dpo-dw">Δw (Chosen)</label>
+              <input id="dpo-dw" type="range" min="-10" max="10" step="0.5" value="-2">
+              <span class="viz-val" id="dpo-dw-val">-2.0</span>
+            </div>
+            <div class="viz-control">
+              <label for="dpo-dl">Δl (Rejected)</label>
+              <input id="dpo-dl" type="range" min="-10" max="10" step="0.5" value="3">
+              <span class="viz-val" id="dpo-dl-val">+3.0</span>
+            </div>
+            <div class="viz-btn-group">
+              <button class="viz-btn" type="button" data-dpo-preset="init">初始 (Δ=0)</button>
+              <button class="viz-btn" type="button" data-dpo-preset="wrong">严重错排</button>
+              <button class="viz-btn" type="button" data-dpo-preset="aligned">已对齐</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas id="dpo-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">隐式奖励边际 β(Δw−Δl)</div>
+              <div class="viz-metric-value coral" id="dpo-m-margin">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">DPO Loss −log σ(u)</div>
+              <div class="viz-metric-value" id="dpo-m-loss">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">梯度聚焦权重 σ(−u)</div>
+              <div class="viz-metric-value accent" id="dpo-m-weight">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">模型排序状态</div>
+              <div class="viz-metric-value" id="dpo-m-status">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="rlvr-grpo">10.5 RLVR、GRPO 与 Test-Time Compute 推理范式</h2>
+        <p>
+          2024–2025 年间，DeepSeek-R1 与 OpenAI o1/o3 系列开启了后训练的新阶段：<strong>RLVR（Reinforcement Learning with Verifiable Rewards）</strong>。在代码生成、数学证明、形式化验证等客观领域，我们根本不需要容易被钻空子的神经网络 Reward Model——直接把生成的答案送进<strong>单元测试沙箱</strong>或<strong>符号等价校验器</strong>，答对给 $R = 1$、答错给 $R = 0$。奖励信号 100% 确定、无偏且不可欺骗。
+        </p>
+
+        <h3>GRPO：用组内相对排名彻底砍掉 Value Critic 网络</h3>
+        <p>
+          既然没有了 Reward Model，PPO 显存账本里最后一座大山就是与 Policy 等大的 Value Critic 网络。<strong>GRPO（Group Relative Policy Optimization）</strong> 提出了一个极其优雅的系统简化：对同一个问题 $x$，用推理引擎并行采样一组 $G$ 条候选轨迹 $\{y_1, \dots, y_G\}$（例如 $G=8$ 或 $16$），经校验器打分得到 $\{R_1, \dots, R_G\}$，直接用<strong>组内标准化分数</strong>作为每条轨迹的优势函数（Advantage）：
+        </p>
+        $$A_i = \frac{R_i - \operatorname{mean}(R_1, \dots, R_G)}{\operatorname{std}(R_1, \dots, R_G) + \varepsilon}.$$
+        <p>
+          这带来两项直接的系统与算法启示：
+        </p>
+        <ul>
+          <li><strong>显存与架构大瘦身：</strong>砍掉 Critic 后，训练侧只需维护 Policy（以及可选的轻量 KL Reference），省出近一半显存用于拉大并发 Rollout 批量；不过采样引擎（如 vLLM）在每步都要生成 $G \times B$ 条长思维链，使得<strong>推理 Rollout 而非反向传播</strong>成为了 RLVR 训练的主要耗时瓶颈。</li>
+          <li><strong>零方差组与 Test-Time Compute：</strong>如果某道题对当前模型太难（$G$ 条全错，$R_i \equiv 0$）或太简单（全对，$R_i \equiv 1$），组内优势全部为 $0$，不产生任何梯度信号（组内有信号的概率为 $1 - p^G - (1-p)^G$）。随着 RLVR 持续训练，模型会自发学会在输出最终答案前花费更多 Token 进行分解、验算与回溯——也就是用推理期算力（<strong>Test-Time Compute</strong>）换取更高准确率。这也是为什么第 11–12 章的高效推理与 Serving 系统，不仅是线上部署的刚需，更是下一代 RLVR 训练集群的核心引擎。</li>
+        </ul>
+
+        <h2 id="code-practice">10.6 原生 PyTorch 实操：SFT Mask、LoRA 合并与 DPO</h2>
+        <p>
+          完整脚本位于 <code>code/ch10_lora_dpo.py</code>。下方展示了核心实现片段以及在 CPU 上实测的完整输出：我们首先验证 Completion-Only Loss Mask 与 Micro-Batch 归一化偏差，随后手写 <code>LoRALinear</code> 在 4 层 Pre-RMSNorm MLP 堆栈上以 <strong>1.56%</strong> 的可训练参数完成微调，验证 <code>merge_weights()</code> 与未合并路径的最大数值误差低于 $10^{-6}$（<code>4.77e-07</code>），最后实测 DPO 损失在不同排序状态下的梯度权重演化。
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch10_lora_dpo.py（核心片段 · 完整版共 260 行）</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">class LoRALinear(nn.Module):
+    """低秩适配线性层：y = x W_0^T + b + (alpha / r) * (x A^T) B^T"""
+
+    def __init__(self, base_linear: nn.Linear, r: int = 8, alpha: float = 16.0):
+        super().__init__()
+        self.base = base_linear
+        self.base.weight.requires_grad = False
+        if self.base.bias is not None:
+            self.base.bias.requires_grad = False
+        self.scaling = alpha / r
+        self.merged = False
+
+        in_f, out_f = base_linear.in_features, base_linear.out_features
+        self.lora_A = nn.Parameter(torch.empty(r, in_f))
+        self.lora_B = nn.Parameter(torch.zeros(out_f, r))  # B=0 保证零扰动冷启动
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        base_out = self.base(x)
+        if self.merged:
+            return base_out
+        return base_out + self.scaling * F.linear(F.linear(x, self.lora_A), self.lora_B)
+
+    @torch.no_grad()
+    def merge_weights(self) -&gt; None:
+        if not self.merged:
+            self.base.weight.add_(self.scaling * (self.lora_B @ self.lora_A))
+            self.merged = True
+
+
+def dpo_loss(policy_chosen_logps, policy_rejected_logps,
+             ref_chosen_logps, ref_rejected_logps, beta: float = 0.1):
+    delta_chosen = policy_chosen_logps - ref_chosen_logps
+    delta_rejected = policy_rejected_logps - ref_rejected_logps
+    logits = beta * (delta_chosen - delta_rejected)
+    losses = -F.logsigmoid(logits)
+    grad_weights = torch.sigmoid(-logits).detach()
+    margins = (beta * (delta_chosen - delta_rejected)).detach()
+    return losses.mean(), grad_weights, margins</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · uv run --no-project --python 3.12 --with torch python llm-book/code/ch10_lora_dpo.py</span>
+            <pre>========================================================================
+1. SFT Chat Template、Completion-Only Loss Mask 与微批归一化陷阱
+========================================================================
+序列总长度 T = 19, 预测位置数 = 18, 参与梯度计算的助手 Token 数 = 6
+  Completion-Only SFT Loss (仅助手回复 + &lt;|im_end|&gt;): 2.6291
+  Full-Sequence Loss (包含用户 Prompt):               2.5690
+
+逐位置移位监督视图 (预测目标 -&gt; label -&gt; 是否计入 Loss):
+  pos  0: 读入 &lt;|im_start|&gt; -&gt; 预测 user         | label=-100 | ✗ Mask (-100)
+  pos  7: 读入 ?            -&gt; 预测 &lt;|im_end|&gt;   | label=-100 | ✗ Mask (-100)
+  pos 11: 读入 assistant    -&gt; 预测 \n           | label=-100 | ✗ Mask (-100)
+  pos 12: 读入 \n           -&gt; 预测 使用           | label=  10 | ✓ 监督
+  pos 13: 读入 使用           -&gt; 预测 free         | label=  11 | ✓ 监督
+  pos 17: 读入 。            -&gt; 预测 &lt;|im_end|&gt;   | label=   1 | ✓ 监督
+
+[工程陷阱] Micro-Batch 归一化偏差验证 (n1=10, n2=90, N=100):
+  错误 Mean-of-Means 损失 = 1.5000 (短回复单 Token 权重被放大 5.00x!)
+  正确 Token-Weighted 损失 = 1.1000 (所有有效 Token 权重严格相等 = 1/100)
+
+========================================================================
+2. LoRALinear 参数压缩、微调与 merge_weights() 零误差验证
+========================================================================
+网络配置: 4 层 MLP 堆栈 (d=512), LoRA rank r=4, alpha=8.0
+  基础冻结参数:   2,097,152
+  LoRA 可训练参数:     32,768 (1.56% of base)
+  初始化 (B=0) 与原模型最大输出偏差: 0.00e+00
+  权重+梯度+AdamW 状态估算: Full FT = 32.00 MiB vs LoRA = 4.50 MiB (节省 85.9%)
+  LoRA 微调 25 步 MSE Loss: step 1 = 0.0644 -&gt; step 25 = 0.0307
+  merge_weights() 整网数值误差: max |y_unmerged - y_merged| = 4.77e-07 (&lt; 1e-6)
+  前向单次耗时 (CPU): Unmerged = 3.45 ms -&gt; Merged = 2.56 ms (推理零 LoRA 旁路开销)
+
+========================================================================
+3. DPO 损失函数、梯度聚焦权重与偏好边际演化
+========================================================================
+固定 beta = 0.1，检查 3 类样本的 DPO 损失与梯度权重 sigma(-beta*(Delta_w - Delta_l)):
+  (1) 初始重合 pi == pi_ref | 隐式奖励边际= +0.00 | Loss=0.6931 | 梯度权重=0.5000
+  (2) 错排样本 (偏好 y_l)  | 隐式奖励边际= -1.00 | Loss=1.3133 | 梯度权重=0.7311
+  (3) 对齐样本 (偏好 y_w)  | 隐式奖励边际= +1.50 | Loss=0.2014 | 梯度权重=0.1824
+  DPO Step  1: Loss=0.6931 | Avg Margin=+0.000 | Avg GradWeight=0.500 | Reward Acc=0%
+  DPO Step 10: Loss=0.3461 | Avg Margin=+0.883 | Avg GradWeight=0.293 | Reward Acc=100%
+  DPO Step 30: Loss=0.0863 | Avg Margin=+2.407 | Avg GradWeight=0.083 | Reward Acc=100%</pre>
+          </div>
+        </div>
+
+        <h2 id="self-check">10.7 本章自测（Systems Check）</h2>
+        <section class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 如果在 SFT 阶段不小心把助手回复末尾的 <code>&lt;|im_end|&gt;</code> 也设成了 <code>label = -100</code>，线上推理时会出现什么现象？</summary>
+            <div class="quiz-answer">
+              <p>模型在训练过程中从未因为预测出 <code>&lt;|im_end|&gt;</code> 而获得正梯度奖励，推理时它会答完正确内容后无法停机，继续凭惯性编造下一轮假的用户提问与助手回答，直到触碰 <code>max_new_tokens</code> 硬上限才被强行截断。因此 Completion-Only Mask 必须<strong>包含且止步于</strong>每轮助手回复后的 <code>&lt;|im_end|&gt;</code>。</p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2. 为什么 LoRA 的“可训练参数占比 1%”并不等于“总训练显存也下降到 1%”？</summary>
+            <div class="quiz-answer">
+              <p>训练显存由四部分组成：基础权重 $W_0$、可训练参数梯度、AdamW 优化器状态以及前向<strong>激活值（Activations）</strong>。LoRA 把梯度和优化器状态缩减了约 98%+，但冻结的 BF16 基础权重（2B/param）依然必须常驻显存，且反向传播计算 $\frac{\partial \mathcal{L}}{\partial A}$ 仍需保存各层前向激活值（除非配合 Activation Checkpointing）。要进一步压缩冻结权重本身，才需要引入 QLoRA 的 4-bit NF4 存储。</p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3. 在使用 LoRA 进行 DPO 训练时，如何以零额外显存代价获取参考模型 $\pi_{\text{ref}}$ 的对数概率？</summary>
+            <div class="quiz-answer">
+              <p>由于 LoRA 冻结了基础权重 $W_0$，DPO 起点上的参考模型 $\pi_{\text{ref}}$ 就是当前模型的未适配基座本身。只要在前向中提供一个临时开关（如 <code>lora_disabled()</code> 上下文管理器，跳过旁路 $\frac{\alpha}{r}BA$），就能直接用同一份权重算出 $\log\pi_{\text{ref}}(y|x)$；更进一步，由于偏好数据集和 $\pi_{\text{ref}}$ 固定不变，工业界通常会离线预先算好并缓存全部样本的 <code>ref_logps</code>，训练期完全省去参考模型的前向计算！</p>
+            </div>
+          </details>
+        </section>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 1 章：Tensor 内存布局与向量化 · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch01.js"></script>
+</head>
+<body data-chapter="ch01">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 1 章 · Tensor 内存布局与向量化</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part I · Chapter 01</div>
+          <h1>Tensor 内存布局与向量化</h1>
+          <p class="chapter-lead">
+            在机器学习教科书里，Tensor 常被抽象地定义为“多维数组”。但在系统工程师眼中，Tensor 是一个<strong>轻量级内存视图描述符（Descriptor）</strong>，背后挂载着一块一维连续的物理内存（Storage）。理解 Stride 步长、Broadcasting 零拷贝技巧、IEEE 浮点位布局以及 SIMD 向量化，是看懂后续所有 LLM 训练与推理优化的起点。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 35 分钟</span>
+            <span class="meta-pill">🐍 <code>code/ch01_tensors_memory.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式可视化实验</span>
+          </div>
+        </header>
+
+        <h2 id="tensor-memory-model">1.1 Tensor 的底层解剖：描述符 + 1D 连续存储</h2>
+        <p>
+          如果你写过 C++23 的 <code>std::mdspan</code>、Rust 的 <code>&amp;[T]</code> 或 Go 的 Slice Header，你几乎已经掌握了 PyTorch <code>Tensor</code> 的全部核心数据结构。无论一个 Tensor 在逻辑上是 2 维矩阵、3 维序列 <code>[Batch, SeqLen, Hidden]</code>，还是 4 维注意力张量 <code>[Batch, Heads, SeqLen, HeadDim]</code>，它在物理内存（CPU RAM 或 GPU HBM）里永远是一块<strong>扁平的一维字节数组</strong>（PyTorch 称之为 <code>UntypedStorage</code>）。
+        </p>
+        <p>
+          真正决定“这块一维字节如何被解释成多维数组”的，是挂在对象头部的四个元数据字段：
+        </p>
+        <ul>
+          <li><strong><code>data_ptr</code>（基址指针）</strong>：指向底层 <code>Storage</code> 起始位置加上偏移量后的首元素物理地址。</li>
+          <li><strong><code>dtype</code>（元素类型）</strong>：决定每个元素占几字节（<code>float32</code> 为 4B，<code>bfloat16</code>/<code>float16</code> 为 2B，<code>int8</code> 为 1B）。</li>
+          <li><strong><code>shape</code>（逻辑形状）</strong>：每个维度的长度 $(N_0, N_1, \dots, N_{k-1})$。</li>
+          <li><strong><code>stride</code>（步长元组）</strong>：沿第 $d$ 个维度前进 1 步时，在底层一维数组中需要跳过的<strong>元素个数</strong> $(s_0, s_1, \dots, s_{k-1})$。</li>
+        </ul>
+
+        <p>
+          因此，读取任意多维索引 $(i_0, i_1, \dots, i_{k-1})$ 对应的物理偏移量，就是一个纯整数乘加公式：
+        </p>
+        $$
+        \text{linear\_index}(i_0, i_1, \dots, i_{k-1}) = \text{storage\_offset} + \sum_{d=0}^{k-1} i_d \cdot s_d
+        $$
+        <p>
+          乘以 <code>itemsize</code>（字节数），即可直接定位到目标字节地址。默认的行主序（Row-Major，同 C 语言二维数组）中，最内层维度步长为 $1$，外层步长依次等于其右侧各维度长度的乘积。例如形状为 $(3, 4)$ 的连续矩阵，其 <code>stride = (4, 1)</code>：同行相邻元素紧挨着（差 4 字节），跨一行跳 4 个元素（差 16 字节）。
+        </p>
+
+        <div class="callout systems">
+          <div class="callout-title">🧠 系统工程师视角：为什么 <code>transpose()</code> 和 <code>view()</code> 是 O(1) 零拷贝？</div>
+          <p>
+            在大模型前向传播中，Multi-Head Attention 每层都要做多次维度重排（<code>reshape</code> + <code>transpose</code>）。如果每次转置都在 HBM 上拷贝几百 MB 数据，显存带宽早就被打爆了。正因为 Tensor 将<strong>逻辑索引视图</strong>与<strong>物理存储</strong>解耦，<code>x.t()</code> 只需要把 <code>shape=(3, 4), stride=(4, 1)</code> 改写成 <code>shape=(4, 3), stride=(1, 4)</code>——整个操作只改写几十字节的元数据，<strong>0 字节数据搬运</strong>，并保持引用计数共享同一块 <code>Storage</code>。
+          </p>
+        </div>
+
+        <h3>零拷贝的代价：别名（Aliasing）与缓存局部性破坏</h3>
+        <p>
+          这种设计和 C/Rust 的可变指针别名一样，带来两个必须刻在脑子里的工程后果：
+        </p>
+        <ol>
+          <li><strong>原地写入会穿透所有共享视图</strong>：如果你修改了 <code>xt = x.t()</code> 中的元素 <code>xt[1, 2] = 999</code>，原张量 <code>x[2, 1]</code> 会同时变成 <code>999</code>，因为它们指向同一个物理地址。</li>
+          <li><strong>非连续视图会打碎硬件预取与向量化</strong>：转置后的 <code>xt</code> 满足 <code>is_contiguous() == False</code>（最内层步长 $s_1 = 4 \neq 1$）。当你试图直接对非连续张量调用 <code>view()</code>，或送入要求连续内存的底层 GEMM / SIMD Kernel 时，必须调用 <code>.contiguous()</code> 触发一次真正的物理重排拷贝，重新换回顺序访问与完整的 Cache Line 利用率。</li>
+        </ol>
+
+        <!-- Viz 1A -->
+        <div class="viz-card" id="viz-stride">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 1A</span>
+              <h3 class="viz-title">Stride &amp; Memory Layout Explorer（逻辑视图 ↔ 物理 RAM 映射器）</h3>
+            </div>
+            <p class="viz-subtitle">切换不同零拷贝视图操作，悬停或点击逻辑网格中的任意元素，观察底层 64B Cache Line 中的精确映射地址与寻址公式。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn active" type="button" data-stride-mode="rowmajor">Row-Major (4×4)</button>
+              <button class="viz-btn" type="button" data-stride-mode="transpose">Transpose (4×4)</button>
+              <button class="viz-btn" type="button" data-stride-mode="reshape">Reshape (2×8)</button>
+              <button class="viz-btn" type="button" data-stride-mode="slice">Slice [::2, 1:]</button>
+              <button class="viz-btn" type="button" data-stride-mode="broadcast">Broadcast (4×4 from 1×4)</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas></canvas>
+            <div style="margin-top:10px;font-size:13px;color:var(--ink-secondary);line-height:1.6;" data-m="formula"></div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">Shape</div>
+              <div class="viz-metric-value accent" data-m="shape">(4, 4)</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Stride</div>
+              <div class="viz-metric-value" data-m="stride">(4, 1)</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">is_contiguous()</div>
+              <div class="viz-metric-value teal" data-m="contiguous">True</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">物理拷贝开销</div>
+              <div class="viz-metric-value" data-m="copy">0 B (零拷贝)</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="broadcasting">1.2 Broadcasting：<code>stride = 0</code> 的零分配魔法</h2>
+        <p>
+          在上面的交互实验里，点击最后一个按钮 <strong>Broadcast (4×4 from 1×4)</strong>，你会看到一条非常巧妙的系统技巧：一个原本只有 4 个元素（16 字节）的行向量 <code>row</code>，逻辑上被扩展成了 $(4, 4)$ 的矩阵，底层却没有多分配 1 个字节。秘密就在于 PyTorch 把第 0 维的步长设成了 <strong><code>stride = (0, 1)</code></strong>。
+        </p>
+        <p>
+          代入寻址公式 $\text{offset} + i \cdot 0 + j \cdot 1 = j$：无论外层行索引 $i$ 是 $0, 1, 2$ 还是 $3$，都会无条件回绕到同一段物理内存 <code>RAM[0..3]</code>！这就是深度学习里无处不在的 <strong>Broadcasting（广播机制）</strong>——比如给一个 Batch 中 1024 个样本同时加上同一个偏置向量（Bias），或者在 Attention 中把一个 Mask 广播到所有 Batch 和所有 Head。
+        </p>
+        <p>
+          PyTorch 判定两个 Tensor 能否自动广播的规则只有两条（从最右侧维度向左对齐逐维检查）：
+        </p>
+        <ol>
+          <li>对应维度的长度<strong>相等</strong>；或者</li>
+          <li>其中一个维度长度为 <strong>1</strong>（或该张量维度数更少，左侧自动补 1）。长度为 1 的维度在计算时虚拟扩展（等效于 <code>stride = 0</code>）。</li>
+        </ol>
+
+        <div class="callout warning">
+          <div class="callout-title">⚠ 实战高频 Bug：静默广播导致的 OOM 与数值错误</div>
+          <p>
+            系统编程里类型或长度不匹配通常会立刻编译报错；但 Broadcasting 的“自动对齐”有时会过于热心。假设张量 <code>a</code> 形状是 <code>(4096, 1)</code>，而你误以为 <code>b</code> 也是列向量，实际它的形状是 <code>(4096,)</code>。执行 <code>a + b</code> 不会报错——右对齐后 <code>(4096, 1)</code> 与 <code>(1, 4096)</code> 会静默广播成一个 <strong><code>(4096, 4096)</code> 的巨大二维矩阵</strong>，内存暴涨 4096 倍！写 LLM 代码时，养成随时 <code>assert x.shape == (...)</code> 的习惯能省去无数小时的 Debug。
+          </p>
+        </div>
+
+        <p>
+          下面用原生 PyTorch 亲自验证 <code>data_ptr()</code>、零拷贝切片、别名穿透以及 <code>expand()</code> 的 <code>stride=0</code> 行为：
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch01_tensors_memory.py · Part 1 &amp; 2：Stride 视图与 Broadcasting 实测</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">import torch
+
+x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+print(f"x (3x4 连续行主序): shape={tuple(x.shape)}, stride={x.stride()}, "
+      f"offset={x.storage_offset()}, contiguous={x.is_contiguous()}, ptr={hex(x.data_ptr())}")
+
+# Zero-copy transpose: 只改元数据，不动底层 1D RAM
+xt = x.t()
+print(f"x.t() (零拷贝转置): shape={tuple(xt.shape)}, stride={xt.stride()}, "
+      f"offset={xt.storage_offset()}, contiguous={xt.is_contiguous()}, ptr={hex(xt.data_ptr())}")
+print(f"  -&gt; 与原 Tensor 共享底层缓冲? {xt.data_ptr() == x.data_ptr()}")
+
+# Zero-copy strided slice: 起点后移 1 个 float32 (4 bytes)，行步长翻倍
+xs = x[::2, 1:]
+byte_delta = xs.data_ptr() - x.data_ptr()
+print(f"x[::2, 1:] (切片): shape={tuple(xs.shape)}, stride={xs.stride()}, "
+      f"offset={xs.storage_offset()}, contiguous={xs.is_contiguous()}, ptr_delta=+{byte_delta}B")
+
+# 共享内存验证: 改视图即改原数组
+xt[1, 2] = 999.0
+print(f"  -&gt; 修改 xt[1, 2] = 999 后，x[2, 1] = {x[2, 1].item():.1f} (同一物理地址!)")
+
+# contiguous() 触发真正的深拷贝重排
+xc = xt.contiguous()
+print(f"xt.contiguous():    shape={tuple(xc.shape)}, stride={xc.stride()}, "
+      f"contiguous={xc.is_contiguous()}, 同一物理缓冲? {xc.data_ptr() == x.data_ptr()}")
+
+# Broadcasting: stride=0 零分配
+row = torch.tensor([[10.0, 20.0, 30.0, 40.0]])  # shape (1, 4)
+expanded = row.expand(4, 4)
+print(f"row:      shape={tuple(row.shape)}, stride={row.stride()}, storage_bytes={row.untyped_storage().nbytes()}")
+print(f"expanded: shape={tuple(expanded.shape)}, stride={expanded.stride()}, "
+      f"storage_bytes={expanded.untyped_storage().nbytes()}, 同一 ptr? {expanded.data_ptr() == row.data_ptr()}")</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 1. Tensor 内存描述符: shape / stride / storage_offset / data_ptr ===
+x (3x4 连续行主序): shape=(3, 4), stride=(4, 1), offset=0, contiguous=True, ptr=0x8265e0400
+x.t() (零拷贝转置): shape=(4, 3), stride=(1, 4), offset=0, contiguous=False, ptr=0x8265e0400
+  -&gt; 与原 Tensor 共享底层缓冲? True
+x[::2, 1:] (切片): shape=(2, 3), stride=(8, 1), offset=1, contiguous=False, ptr_delta=+4B
+  -&gt; 修改 xt[1, 2] = 999 后，x[2, 1] = 999.0 (同一物理地址!)
+xt.contiguous():    shape=(4, 3), stride=(3, 1), contiguous=True, 同一物理缓冲? False
+
+=== 2. Broadcasting: 零分配的 stride=0 技巧 ===
+row:      shape=(1, 4), stride=(4, 1), storage_bytes=16
+expanded: shape=(4, 4), stride=(0, 1), storage_bytes=16, 同一 ptr? True
+(4x4) + (1x4) -&gt; shape=(4, 4), row0=[10.0, 21.0, 32.0, 43.0], row3=[22.0, 33.0, 44.0, 55.0]</pre>
+          </div>
+        </div>
+
+        <h2 id="floating-point-formats">1.3 深度学习的数值格式：FP32、FP16 与 BF16</h2>
+        <p>
+          在通用软件工程里，<code>double</code>（FP64）和 <code>float</code>（FP32）几乎统治一切。但到了大语言模型时代，位宽直接决定生死：一个 80 亿参数（8B）的 Llama 模型，光是静态权重本身，用 FP32 存储就需要 $8 \times 10^9 \times 4\text{ B} = 32\text{ GB}$，换成 16-bit 立刻腰斩到 <strong>16 GB</strong>；更重要的是，现代 GPU（如 NVIDIA Hopper / Blackwell）的 Tensor Core 执行 16-bit 矩阵乘的算力通常是 FP32 的 <strong>2× 到 8×</strong>，且显存带宽压力直接减半。
+        </p>
+        <p>
+          那么问题来了：都是 16 个比特，为什么现代 LLM 预训练几乎一边倒地选择 <strong>BF16（Brain Floating Point）</strong>，而不是 IEEE 标准里的 <strong>FP16（Half Precision）</strong>？答案藏在 IEEE-754 的比特切分里。任何正规（Normal）浮点数都按如下公式解码：
+        </p>
+        $$
+        x = (-1)^{s} \cdot 2^{E - \text{bias}} \cdot \left(1 + \frac{M}{2^{m}}\right)
+        $$
+        <p>
+          其中 $s$ 是 1 位符号位，$E$ 是无符号指数字段（控制<strong>动态范围</strong>，即能表示多大/多小的数），$M$ 是 $m$ 位尾数字段（控制<strong>相对精度</strong>，即相邻两个可表示数的间隔，在 $[1, 2)$ 区间内最小步长 $\varepsilon = 2^{-m}$）。三种格式的位分配截然不同：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>格式</th>
+                <th>总位宽</th>
+                <th>Sign / Exp / Mantissa</th>
+                <th>最大有限值 (Max)</th>
+                <th>最小正规正数 (Tiny)</th>
+                <th>精度 $\varepsilon$ ($1 + \varepsilon \gt 1$)</th>
+                <th>LLM 工程角色</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>FP32</code></td>
+                <td>32 bit (4 B)</td>
+                <td>1 / <strong>8</strong> / 23</td>
+                <td>$3.40 \times 10^{38}$</td>
+                <td>$1.18 \times 10^{-38}$</td>
+                <td>$1.19 \times 10^{-7}$</td>
+                <td>Master Weights 主权重、累加器、归一化与 Softmax</td>
+              </tr>
+              <tr>
+                <td><code>FP16</code></td>
+                <td>16 bit (2 B)</td>
+                <td>1 / <strong>5</strong> / 10</td>
+                <td><strong>$65{,}504$</strong></td>
+                <td>$6.10 \times 10^{-5}$</td>
+                <td>$9.77 \times 10^{-4}$</td>
+                <td>易上溢 (<code>Inf</code>) 与梯度下溢 (<code>0</code>)，训练必须配 Loss Scaling</td>
+              </tr>
+              <tr>
+                <td><code>BF16</code></td>
+                <td>16 bit (2 B)</td>
+                <td>1 / <strong>8</strong> / 7</td>
+                <td><strong>$3.39 \times 10^{38}$</strong></td>
+                <td>$1.18 \times 10^{-38}$</td>
+                <td>$7.81 \times 10^{-3}$</td>
+                <td><strong>现代 LLM 训练首选</strong>：与 FP32 同动态范围，几乎不溢出</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          请重点盯住两个让零基础工程师最容易栽跟头的静默数值陷阱（都不会抛异常，只会悄悄毁掉训练）：
+        </p>
+        <ul>
+          <li><strong>FP16 的窄范围陷阱（溢出 &amp; 下溢）</strong>：FP16 只有 5 位指数，最大值仅为 <code>65504</code>。神经网络中一个未归一化的点积或平方项轻松达到 $300^2 = 90{,}000$，在 FP16 里会瞬间变成 <code>inf</code>，下一层立刻传染成全网 <code>NaN</code>；而在反向传播中，很多微小梯度在 $10^{-6}\sim 10^{-8}$ 量级，直接低于 FP16 的正规数下限（$6.1 \times 10^{-5}$），最终截断为精确的 <code>0.0</code>。</li>
+          <li><strong>BF16 的粗尾数陷阱（大数吃小数）</strong>：BF16 直接照搬了 FP32 的高 16 位（同样 8 位指数，转 FP32 只需左移 16 位补零！），彻底根除了溢出烦恼；代价是尾数仅剩 7 位，相邻间隔高达 $\varepsilon = 2^{-7} \approx 0.0078$。如果一个权重 $w = 1.0$ 加上一次微小梯度更新 $\Delta w = 0.001$，BF16 会直接<strong>四舍五入回 <code>1.0</code></strong>，导致参数彻底“冻住”不再学习！</li>
+        </ul>
+
+        <div class="callout insight">
+          <div class="callout-title">💡 工程解法预览：Mixed-Precision Training（混合精度训练）</div>
+          <p>
+            既然 BF16 算矩阵乘又快又不溢出，但做细粒度权重累加会“吃掉小数”，工业界标准的解法顺理成章：<strong>前向/反向的大矩阵乘法用 BF16 跑满 Tensor Core，而优化器里单独维护一份 FP32 的 Master Weights（主权重）用来精确累加微小更新</strong>。我们会在第 2 章与第 8 章定量拆解它的显存账本。
+          </p>
+        </div>
+
+        <!-- Viz 1B -->
+        <div class="viz-card" id="viz-float">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 1B</span>
+              <h3 class="viz-title">IEEE Float Bit Inspector（FP32 / FP16 / BF16 比特位检视器）</h3>
+            </div>
+            <p class="viz-subtitle">切换浮点格式或点击预设数值，亲自点按每一个比特位观察 Sign / Exponent / Mantissa 如何决定动态范围与溢出。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn" type="button" data-float-fmt="fp32">FP32 (1+8+23)</button>
+              <button class="viz-btn" type="button" data-float-fmt="fp16">FP16 (1+5+10)</button>
+              <button class="viz-btn active" type="button" data-float-fmt="bf16">BF16 (1+8+7)</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+              <span style="font-size:12px;font-weight:600;color:var(--ink-muted);">预设:</span>
+              <button class="viz-btn" type="button" data-float-preset="1.0">1.0</button>
+              <button class="viz-btn" type="button" data-float-preset="65504">65504 (FP16 Max)</button>
+              <button class="viz-btn" type="button" data-float-preset="100000">1e5 (FP16 Overflow→Inf!)</button>
+              <button class="viz-btn" type="button" data-float-preset="0.00001">1e-5 (Grad Underflow)</button>
+              <button class="viz-btn" type="button" data-float-preset="1.001">1.001 (BF16 吞小数)</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <div data-float-bits></div>
+            <div style="margin:12px 0 10px;font-size:12.5px;color:var(--ink-secondary);" data-m="decode"></div>
+            <canvas></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">解码十进制值</div>
+              <div class="viz-metric-value accent" data-m="val">1</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">指数动态范围</div>
+              <div class="viz-metric-value" data-m="range">±3.39 × 10³⁸</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">机器精度 ε (@1.0)</div>
+              <div class="viz-metric-value" data-m="eps">7.81 × 10⁻³</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">数值诊断</div>
+              <div class="viz-metric-value teal" data-m="status">✓ 同 FP32 动态范围</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch01_tensors_memory.py · Part 3：三大数值陷阱真实复现</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">for dt in (torch.float32, torch.float16, torch.bfloat16):
+    fi = torch.finfo(dt)
+    print(f"{str(dt):15s} | bits={fi.bits:2d} | max={fi.max:11.4e} | "
+          f"tiny(normal)={fi.tiny:10.3e} | eps(1+x&gt;1)={fi.eps:10.3e}")
+
+# 陷阱 A: 300^2 溢出
+val = torch.tensor(300.0)
+for dt in (torch.float32, torch.float16, torch.bfloat16):
+    print(f"  300^2 in {str(dt):15s} -&gt; {(val.to(dt) ** 2).item()}")
+
+# 陷阱 B: 1.0 + 0.001 大数吃小数
+for dt in (torch.float32, torch.float16, torch.bfloat16):
+    updated = (torch.tensor(1.0, dtype=dt) + torch.tensor(0.001, dtype=dt)).item()
+    print(f"  1.0+1e-3 in {str(dt):15s} -&gt; {updated:.6f} (delta={updated - 1.0:.6f})")
+
+# 陷阱 C: 1e-8 极小梯度下溢
+for dt in (torch.float32, torch.float16, torch.bfloat16):
+    print(f"  1e-8 in {str(dt):15s} -&gt; {torch.tensor(1e-8, dtype=dt).item():.3e}")</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 3. FP32 vs FP16 vs BF16: 动态范围与精度权衡 ===
+torch.float32   | bits=32 | max= 3.4028e+38 | tiny(normal)= 1.175e-38 | eps(1+x&gt;1)= 1.192e-07
+torch.float16   | bits=16 | max= 6.5504e+04 | tiny(normal)= 6.104e-05 | eps(1+x&gt;1)= 9.766e-04
+torch.bfloat16  | bits=16 | max= 3.3895e+38 | tiny(normal)= 1.175e-38 | eps(1+x&gt;1)= 7.812e-03
+
+[陷阱 A] 溢出测试: 300.0 ** 2 (期望 90000.0)
+  torch.float32   -&gt; 90000.0
+  torch.float16   -&gt; inf
+  torch.bfloat16  -&gt; 90112.0
+
+[陷阱 B] 大数吃小数测试: 1.0 + 0.001 (模拟微小梯度更新)
+  torch.float32   -&gt; 1.001000 (delta=0.001000)
+  torch.float16   -&gt; 1.000977 (delta=0.000977)
+  torch.bfloat16  -&gt; 1.000000 (delta=0.000000)
+
+[陷阱 C] 极小梯度下溢测试: 1e-8
+  torch.float32   -&gt; 1.000e-08
+  torch.float16   -&gt; 0.000e+00
+  torch.bfloat16  -&gt; 1.001e-08</pre>
+          </div>
+        </div>
+
+        <h2 id="vectorization-simd">1.4 向量化与执行模型：为什么严禁写 Python 循环？</h2>
+        <p>
+          对于熟悉 C/Rust 的系统工程师，刚接触 PyTorch 时最容易产生的疑问是：<em>“Python 这么慢，怎么能用来训练千亿参数大模型？”</em> 答案是：<strong>Python 从来不碰真正的数据计算，它只是一个向 C++/CUDA 异步提交指令的遥控器（Control Plane）</strong>。
+        </p>
+        <p>
+          当你写下 <code>C = A @ B</code>（矩阵乘法 GEMM，General Matrix Multiply，计算量 $2N^3$ FLOPs），PyTorch 只做一次极轻量的 C++ 分发，随即交由底层高度调优的线性代数库（CPU 上是 OpenBLAS / MKL / Apple Accelerate AMX；GPU 上是 cuBLAS / CUTLASS）执行。相比手写 Python 标量循环，向量化同时叠加了四层数量级加速：
+        </p>
+        <ol>
+          <li><strong>消除解释器与装箱开销</strong>：Python 的 <code>float</code> 是堆上 24 字节的 <code>PyFloatObject</code>，循环遍历充满了指针追踪和引用计数操作；Tensor 的 <code>Storage</code> 则是零包装的紧密 4B/2B 连续数组。</li>
+          <li><strong>SIMD / 矩阵指令并行</strong>：一条 CPU AVX-512 或 Apple AMX / GPU Tensor Core 指令，单时钟周期即可完成数十至数百次乘加（FMA, Fused Multiply-Add）。</li>
+          <li><strong>Cache-Blocked Tiling（缓存分块）</strong>：GEMM 微内核将大矩阵切成适配寄存器与 L1/L2 Cache 的小块，让每次从主存加载的数据被复用几十次，大幅提升算术强度（第 7 章 Roofline 将详述）。</li>
+          <li><strong>多核与异步流水线</strong>：底层库自动拉满所有 CPU 核或上百个 GPU SM；在 GPU 上，Python 线程把 Kernel Launch 推入异步 Command Queue 后立刻返回继续组装下一个算子，实现控制面与数据面完全重叠（注意：调用 <code>.item()</code> 或 <code>print(tensor)</code> 会强制触发 CPU↔GPU 同步屏障，在热循环里必须避免！）。</li>
+        </ol>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch01_tensors_memory.py · Part 4：Python 三重循环 vs torch.matmul 吞吐对比</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">torch.manual_seed(42)
+n = 128
+a_t, b_t = torch.randn(n, n), torch.randn(n, n)
+a_py, b_py = a_t.tolist(), b_t.tolist()
+
+# 1. 纯 Python 三重循环
+t0 = time.perf_counter()
+c_py = [[0.0] * n for _ in range(n)]
+for i in range(n):
+    ai, ci = a_py[i], c_py[i]
+    for k in range(n):
+        aik, bk = ai[k], b_py[k]
+        for j in range(n):
+            ci[j] += aik * bk[j]
+t_py = (time.perf_counter() - t0) * 1000.0
+
+# 2. 原生 PyTorch GEMM (底层调用 BLAS/AMX/AVX SIMD + 多核分块)
+_ = a_t @ b_t  # warmup
+t0 = time.perf_counter()
+for _ in range(50):
+    c_t = a_t @ b_t
+t_vec = (time.perf_counter() - t0) * 1000.0 / 50</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · Apple Silicon CPU (PyTorch 2.15.0)</span>
+            <pre>=== 4. 向量化威力: Python 标量循环 vs BLAS/SIMD 矩阵乘 (torch.matmul) ===
+N=128x128 GEMM (2*N^3 = 4,194,304 FLOPs):
+  Python 三重循环:    52.50 ms
+  torch.matmul:      0.0058 ms  (加速比 9,115x, max_err=1.91e-05)
+N=1024x1024 GEMM: 1.42 ms/iter  (~1515.7 GFLOP/s on CPU)</pre>
+          </div>
+        </div>
+
+        <p>
+          短短 <code>128 × 128</code> 的小矩阵，向量化就带来了 <strong>9,100+ 倍</strong> 的实测差距；而 <code>1024 × 1024</code> 的 GEMM 仅耗时 1.42 ms，在单机 CPU 上飙到了 <strong>1.5 TFLOP/s</strong>！更微妙的是：留意输出里的 <code>max_err=1.91e-05</code>——即使算的都是同一批 FP32 浮点数，由于向量化分块改变了浮点加法结合顺序（$(a+b)+c \neq a+(b+c)$）以及硬件 FMA 合并舍入，结果存在 $10^{-5}$ 量级的合理差异。在写深度学习单元测试时，永远用 <code>torch.allclose(a, b, atol=1e-5)</code> 而非 <code>==</code>。
+        </p>
+
+        <h2 id="quiz">1.5 本章自测</h2>
+        <p>合上笔记，用系统工程师的直觉检验一下本节核心要点（点击展开解析）：</p>
+        <div class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1：有一个连续的 3D 张量 <code>x</code>，形状为 <code>(2, 3, 4)</code>。它的 <code>stride()</code> 是多少？如果调用 <code>y = x.transpose(1, 2)</code>，<code>y</code> 分配了多少新内存？之后立刻调用 <code>y.view(2, 12)</code> 会发生什么？</summary>
+            <div class="quiz-answer">
+              <p>
+                行主序下 <code>x.stride() == (12, 4, 1)</code>。调用 <code>y = x.transpose(1, 2)</code> 后，<code>y.shape == (2, 4, 3)</code>、<code>y.stride() == (12, 1, 4)</code>，<strong>新分配 0 字节数据内存</strong>（仅创建一个新元数据头指向同一 <code>Storage</code>）。
+              </p>
+              <p>
+                由于 <code>y</code> 的最内层步长是 <code>4</code> 而非 <code>1</code>（<code>is_contiguous() == False</code>），立刻调用 <code>y.view(2, 12)</code> 会抛出 <code>RuntimeError: view size is not compatible with input tensor's size and stride</code>。此时必须改用 <code>y.contiguous().view(2, 12)</code>（或 <code>y.reshape(2, 12)</code>，它会在不连续时自动执行一次拷贝）。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2：假设你想把两个 FP32 的大数组 <code>a</code>（元素值都在 500 左右）做逐元素平方，为什么转成 BF16 能正常完成而转成 FP16 会直接崩盘？反过来，为什么用纯 BF16 存权重直接做梯度下降又会学不动？</summary>
+            <div class="quiz-answer">
+              <p>
+                $500^2 = 250{,}000$ 远超 FP16 的最大有限值 $65{,}504$（仅 5 位指数），所以 FP16 立刻上溢成 <code>inf</code>；而 BF16 拥有和 FP32 相同的 8 位指数，上限高达 $3.39 \times 10^{38}$，可以轻松表示 $250{,}000$。
+              </p>
+              <p>
+                但 BF16 只有 7 位尾数，在权重 $w \approx 1.0$ 附近相邻两个可表示数的间隔为 $\varepsilon = 2^{-7} \approx 0.0078$。如果学习率乘以梯度得到的更新量 $|\Delta w| \lt \varepsilon / 2 \approx 0.0039$，<code>w - Δw</code> 在 BF16 舍入后会原封不动退回 <code>w</code>，导致权重永远不更新。因此生产训练必须用 FP32 保存 Master Weights。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3：你在 GPU 训练循环的每一步都写了一句 <code>if loss.item() &gt; 10: print("spike!")</code>，结果发现 GPU 利用率从 95% 掉到了 40%。从系统执行模型的角度看，为什么这一行简单的 <code>if</code> 会拖慢整个训练？</summary>
+            <div class="quiz-answer">
+              <p>
+                PyTorch 的 GPU 计算是<strong>异步流水线</strong>：CPU（Python）往 CUDA Stream 里不断塞入 Kernel Launch 命令，并不等待 GPU 算完。但 <code>loss.item()</code> 要求把 GPU 显存里的标量值读回 CPU 内存供 Python 做条件分支判断，这会插入一道<strong>硬同步屏障（cudaStreamSynchronize）</strong>，强迫 CPU 干等前面排队的全部 GPU Kernel 执行完毕，同时 GPU 在等 CPU 发下一批指令时陷入空转（Bubble）。正确做法是每 50–100 步才同步打印一次日志，或使用异步指标记录。
+              </p>
+            </div>
+          </details>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

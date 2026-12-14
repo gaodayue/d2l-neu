@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 5 章 · Attention、Multi-Head 与 RoPE · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch05.js"></script>
+</head>
+<body data-chapter="ch05">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 5 章 · Attention、Multi-Head 与 RoPE</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part II · Transformer 与 LLM 核心 · Chapter 05</div>
+          <h1>Attention、Multi-Head 与 RoPE</h1>
+          <p class="chapter-lead">
+            第 3 章的 MLP 只能孤立地处理单个 Token 向量，无法让序列中相隔千里的词彼此通信。
+            本章彻底拆解 Transformer 最核心的跨位置通信引擎：把 <strong>Self-Attention</strong> 理解为一块可微分的<strong>软哈希表（Soft HashMap）</strong>，
+            推导 $\frac{1}{\sqrt{d_k}}$ 缩放、<strong>Causal Mask</strong>、<strong>Multi-Head</strong> 与 <strong>GQA</strong> 的工程账本，
+            并用复平面几何彻底讲透 <strong>RoPE（旋转位置编码）</strong>为何成为现代 LLM 的唯一霸主。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 55 分钟</span>
+            <span class="meta-pill">🔗 前置：第 1 章 Stride、第 3 章 Softmax</span>
+            <span class="meta-pill">🐍 随书代码 <code>code/ch05_attention_rope.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互实验</span>
+          </div>
+        </header>
+
+        <h2 id="soft-hashmap">5.1 从固定状态瓶颈到「可微分软哈希表」</h2>
+        <p>
+          在 Transformer 出现之前，处理变长序列的主流架构是循环神经网络（RNN）：像一个流式状态机，每读入一个新 Token $x_t$，就原地更新一个固定宽度的隐藏状态向量 $\mathbf{h}_t = f(\mathbf{h}_{t-1}, \mathbf{x}_t)$。
+          从系统架构的视角审视，这种设计有两处硬伤：
+        </p>
+        <ol>
+          <li><strong>有损信息瓶颈</strong>：无论前面读了 100 个还是 10,000 个 Token，历史信息都被强行塞进一个定长向量 $\mathbf{h}_t \in \mathbb{R}^D$，早在不知道后面会问什么问题之前就被迫做了有损压缩。</li>
+          <li><strong>$O(T)$ 串行数据依赖</strong>：$\mathbf{h}_t$ 强依赖 $\mathbf{h}_{t-1}$，训练时无法跨时间步并行，GPU 上千个 Tensor Core 只能干瞪眼等一条单线程流水线逐个推进。</li>
+        </ol>
+        <p>
+          系统工程师最熟悉的解法是什么？<strong>别提前压缩——把历史记录原封不动存进内存表，等查询到达时再按需检索！</strong>
+          这就是 <strong>Attention（注意力机制）</strong>的本质。
+        </p>
+
+        <div class="callout systems">
+          <div class="callout-title">🛠 心智模型：Hard HashMap → Differentiable Soft HashMap</div>
+          <p>
+            假设内存里存着 $m$ 条键值对 $\mathcal{D} = \{(\mathbf{k}_1, \mathbf{v}_1), \dots, (\mathbf{k}_m, \mathbf{v}_m)\}$。
+            在 C++/Rust 的 <code>unordered_map</code> 中，给定查询 $\mathbf{q}$，要么精确命中某个 <code>key</code> 返回对应的 <code>val</code>，要么返回 <code>NULL</code>——这是一个阶跃函数，导数几乎处处为 0，无法用梯度下降训练。
+          </p>
+          <p>
+            <strong>Soft HashMap（注意力池化）</strong>把「非 0 即 1 的精确命中」平滑成「按相似度加权混合」：对表里<strong>每一条 Key</strong> 算一个实数兼容分 $a(\mathbf{q}, \mathbf{k}_j)$，经 Softmax 变成归一化权重 $\alpha_j \in (0,1)$，再把所有 Value 加权求和返回：
+          </p>
+          $$\mathrm{Attention}(\mathbf{q}, \mathcal{D}) = \sum_{j=1}^{m} \alpha(\mathbf{q}, \mathbf{k}_j)\,\mathbf{v}_j, \qquad \alpha(\mathbf{q}, \mathbf{k}_j) = \frac{\exp(a(\mathbf{q}, \mathbf{k}_j))}{\sum_{l=1}^{m} \exp(a(\mathbf{q}, \mathbf{k}_l))}.$$
+          <p>
+            整个过程处处可微，检索结果平滑过渡于「精确单点查表（one-hot 权重）」与「全局平均池化（均匀权重）」之间；且任意两个相隔 $T$ 个位置的 Token 之间只需 <strong>$O(1)$ 跳</strong>即可直接通信！
+          </p>
+        </div>
+
+        <h3>Self-Attention 与三路独立投影（Q / K / V）</h3>
+        <p>
+          在纯解码器语言模型中，我们只有一条输入序列 $\mathbf{X} \in \mathbb{R}^{T \times D}$。为了能让句中每个词既能「发起提问」、又能「被别人检索」、还能「提供载荷内容」，<strong>Self-Attention（自注意力）</strong>用三组可学习的线性投影矩阵 $\mathbf{W}_q, \mathbf{W}_k, \mathbf{W}_v \in \mathbb{R}^{D \times d_k}$，把同一批输入 $\mathbf{X}$ 分别映射成 Query、Key、Value：
+        </p>
+        $$\mathbf{Q} = \mathbf{X}\mathbf{W}_q, \qquad \mathbf{K} = \mathbf{X}\mathbf{W}_k, \qquad \mathbf{V} = \mathbf{X}\mathbf{W}_v.$$
+        <p>
+          为什么要费事拆分 $\mathbf{W}_q$ 和 $\mathbf{W}_k$，而不是只用同一个投影 $\mathbf{U} = \mathbf{X}\mathbf{W}$？
+          如果 $\mathbf{Q} = \mathbf{K} = \mathbf{U}$，那么相似度矩阵 $\mathbf{S} = \mathbf{U}\mathbf{U}^\top$ 将是对称半正定矩阵（$s_{ij} = s_{ji}$ 且受 Cauchy-Schwarz 约束 $s_{ij} \le \max(s_{ii}, s_{jj})$）：代词 <code>its</code> 指向 <code>kernel</code> 的意愿将被强迫等于 <code>kernel</code> 指向 <code>its</code> 的意愿，且几乎所有词都会最爱看自己！拆成三路投影彻底解耦了<strong>「谁在找（Query）」「谁被找（Key）」「带回什么载荷（Value）」</strong>三个角色。
+        </p>
+
+        <h2 id="scaled-dot-product">5.2 Scaled Dot-Product Attention 与因果掩码</h2>
+        <p>
+          如何设计打分函数 $a(\mathbf{q}, \mathbf{k})$？早期研究曾用一层小 MLP 做加法打分，但它必须物化一个三维中间张量 $(T, T, r)$，既耗显存又难吃满 GPU。
+          现代 Transformer 全部采用<strong>缩放点积注意力（Scaled Dot-Product Attention）</strong>，把全部 $T^2$ 对相似度打包成 GPU 最擅长的单次稠密矩阵乘法 $\mathbf{Q}\mathbf{K}^\top$：
+        </p>
+        $$\mathrm{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \mathrm{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} + \mathbf{M}\right)\mathbf{V}.$$
+
+        <h3>为什么非要除以 $\sqrt{d_k}$？（方差爆炸与 Softmax 梯度消失）</h3>
+        <p>
+          假设初始化时 $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ 的每个分量独立满足均值 0、方差 1。那么内积 $\mathbf{q}^\top \mathbf{k} = \sum_{r=1}^{d_k} q_r k_r$ 的期望仍为 0，但方差会随维度线性累加：
+        </p>
+        $$\mathrm{Var}(\mathbf{q}^\top \mathbf{k}) = \sum_{r=1}^{d_k} \mathrm{Var}(q_r)\,\mathrm{Var}(k_r) = d_k \implies \mathrm{Std}(\mathbf{q}^\top \mathbf{k}) = \sqrt{d_k}.$$
+        <p>
+          当单头维度 $d_k = 128$ 或 $256$ 时，随机内积的标准差高达 $11\text{–}16$！如此巨大的 logits 一旦送进 $\exp(\cdot)$，最大值会瞬间吞噬几乎 100% 的概率质量，使 Softmax 退化成尖锐的 one-hot 脉冲。
+          回顾 Softmax 的雅可比矩阵 $\frac{\partial \boldsymbol{\alpha}}{\partial \mathbf{a}} = \mathrm{diag}(\boldsymbol{\alpha}) - \boldsymbol{\alpha}\boldsymbol{\alpha}^\top$：一旦 $\boldsymbol{\alpha}$ 趋近 one-hot，整个雅可比矩阵趋近<strong>全零矩阵</strong>，反向梯度彻底窒息，未被随机选中的 Key 永远翻不了身。
+          除以 $\sqrt{d_k}$ 恰好把初始打分方差精准拉回 $1$，使 Softmax 初始熵与维度 $d_k$ 完全解耦。
+        </p>
+
+        <h3>Causal Mask（因果掩码）与低精度数值陷阱</h3>
+        <p>
+          第 4 章提到，训练阶段我们一次性把整条序列 $x_1, \dots, x_T$ 喂进模型并行计算。如果不加限制，第 $i$ 个位置就能在 $\mathbf{Q}\mathbf{K}^\top$ 里偷看到未来位置 $j \gt i$ 的答案，训练损失会作弊式地跌到 0，推理时却彻底瘫痪。
+          <strong>Causal Mask（因果掩码）</strong>构造一个下三角布尔矩阵（允许 $j \le i$，禁止 $j \gt i$），在 Softmax 之前将上三角的所有违规分数替换为极大负数，从而经 $\exp(-\infty) = 0$ 严格归零。
+        </p>
+
+        <div class="callout warning">
+          <div class="callout-title">⚠ FP16 / BF16 掩码值的工程踩坑实录</div>
+          <p>
+            不要在生产代码中随手写 <code>scores.masked_fill(~mask, -1e9)</code>！在 FP16 下，最大有限数值仅为 <code>65504</code>，写入 <code>-1e9</code> 会直接溢出变成 <code>-inf</code>；而如果遇到整行都被 Padding Mask 遮住的特殊情况，数值稳定 Softmax 执行 <code>(-inf) - max(-inf)</code> 会立刻产生 <strong><code>NaN</code></strong> 污染整张梯度图。
+            稳健的做法是使用当前 dtype 的最小有限值 <code>torch.finfo(scores.dtype).min</code>（在全因果下三角场景中，因对角线 $j=i$ 永远为 True，每行至少有 1 个有效 Key，不会全行被遮）。
+          </p>
+        </div>
+
+        <!-- Viz 5A: Interactive Causal Self-Attention Heatmap & Soft-HashMap Inspector -->
+        <div class="viz-card" id="viz-attention">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 5A</span>
+              <h3 class="viz-title">因果自注意力矩阵与 Soft-HashMap 逐行解剖器</h3>
+            </div>
+            <p class="viz-subtitle">点击左侧热力图的任意 Query 行（默认选中 <code>its</code>），观察不同注意力头如何按需检索历史 Key，并切换 Causal Mask 体验「防偷看未来」机制。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn" type="button" data-attn-head="0">Head 0: 语法主谓</button>
+              <button class="viz-btn active" type="button" data-attn-head="1">Head 1: 指代消解 (its→kernel)</button>
+              <button class="viz-btn" type="button" data-attn-head="2">Head 2: 局部邻近</button>
+            </div>
+            <button class="viz-btn active" id="attn-mask-toggle" type="button">Causal Mask: ON (因果下三角)</button>
+          </div>
+          <div class="viz-stage">
+            <div id="attn-head-desc" style="font-size:12.5px;color:var(--ink-secondary);margin-bottom:12px;padding:6px 10px;border-radius:6px;background:var(--bg-subtle);border:1px solid var(--border);"></div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px;align-items:start;">
+              <div>
+                <canvas id="attn-canvas" style="cursor:pointer;"></canvas>
+              </div>
+              <div id="attn-inspector"></div>
+            </div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">当前选中 Query</div>
+              <div class="viz-metric-value coral" id="attn-m-query">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">可见上下文 Key 数</div>
+              <div class="viz-metric-value" id="attn-m-keys">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">最高权重聚焦目标</div>
+              <div class="viz-metric-value accent" id="attn-m-top">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">该行注意力熵 H</div>
+              <div class="viz-metric-value teal" id="attn-m-ent">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="multihead-attention">5.3 Multi-Head Attention 与 GQA：并行多通道检索</h2>
+        <p>
+          在上面的实验中，你已经看到同一个句子里，动词 <code>allocates</code> 需要找主语 <code>kernel</code>，代词 <code>its</code> 需要做指代消解，每个词还同时需要关注紧邻的局部语法搭配。
+          <strong>如果只有一个注意力头，每个 Query 只能输出一套 Softmax 权重</strong>，被迫把主语、宾语和局部上下文揉成一锅粥（信息论上可以严格证明：单头试图同时拷贝两个独立随机向量时，相对均方误差下界恒 $\ge 1/2$）。
+        </p>
+        <p>
+          <strong>Multi-Head Attention（MHA，多头注意力）</strong>的思路就像多核 SIMD 通道：把总维度 $D$ 均分成 $H$ 个独立子空间（每头宽度 $d_h = D / H$，工业界标准为 $d_h \in \{64, 128\}$），每个头各自维护一套投影，独立计算 Softmax 检索，最后把 $H$ 路结果拼接并用 $\mathbf{W}_o \in \mathbb{R}^{D \times D}$ 重新线性混合：
+        </p>
+        $$\mathbf{Z}_h = \mathrm{Attention}\!\left(\mathbf{X}\mathbf{W}_q^{(h)},\,\mathbf{X}\mathbf{W}_k^{(h)},\,\mathbf{X}\mathbf{W}_v^{(h)}\right) \in \mathbb{R}^{T \times d_h}, \qquad \mathrm{MHA}(\mathbf{X}) = \mathrm{Concat}(\mathbf{Z}_1, \dots, \mathbf{Z}_H)\mathbf{W}_o.$$
+
+        <div class="callout insight">
+          <div class="callout-title">⚡ 系统级技巧：零拷贝分头与「拆分多头不增加 FLOPs」</div>
+          <p>
+            千万不要用 Python <code>for</code> 循环逐头调用 $H$ 次小矩阵乘法！标准实现先把所有头的投影合并成一个宽矩阵 <code>W_qkv = nn.Linear(D, 3 * D)</code>（1 次大 GEMM 吃满 Tensor Core），再通过零拷贝的 <code>.view(B, T, H, d_h).transpose(1, 2)</code> 把内存视图切成 <code>(B, H, T, d_h)</code>，利用 Batched MatMul 一口气并行算完所有头。
+          </p>
+          <p>
+            更美妙的是，把宽度 $D$ 拆成 $H$ 个宽度 $d_h = D/H$ 的头，<strong>总参数量（$4D^2$）和主导 FLOPs（$8TD^2 + 4T^2D$）竟然完全不随头数 $H$ 增加</strong>！因为每个头的内积长度缩小 $H$ 倍，而头数增加 $H$ 倍，二者正好抵消（仅 $O(HT^2)$ 的 Softmax 标量开销随 $H$ 增长）。
+          </p>
+        </div>
+
+        <h3>序列层复杂度对比与 GQA 预告</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>序列建模层</th>
+                <th>单层计算量（FLOPs）</th>
+                <th>串行依赖步数</th>
+                <th>任意两词最大通信跳数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1D 卷积（核宽 $k$）</td>
+                <td>$O(k T D^2)$</td>
+                <td>$O(1)$（并行）</td>
+                <td>$O(T / k)$</td>
+              </tr>
+              <tr>
+                <td>循环网络（RNN）</td>
+                <td>$O(T D^2)$</td>
+                <td>$O(T)$（串行瓶颈）</td>
+                <td>$O(T)$（长程梯度衰减）</td>
+              </tr>
+              <tr>
+                <td><strong>Self-Attention</strong></td>
+                <td><strong>$8 T D^2 + 4 T^2 D$</strong></td>
+                <td><strong>$O(1)$（全并行）</strong></td>
+                <td><strong>$O(1)$（一步直达）</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Self-Attention 换来全并行与 $O(1)$ 通信跳数的代价，是 $4T^2 D$ 的二次方项（当 $T \gt 2D$ 时超过线性投影成本），以及推理时必须缓存全部历史 Key/Value 造成的显存压力。
+          为此，Llama-3、Qwen3、Mistral 等现代模型普遍采用 <strong>GQA（Grouped-Query Attention，分组查询注意力）</strong>：保留 $H$ 个 Query 头，但只配置 $H_{\text{kv}} \lt H$ 组 Key/Value 头（例如 Llama-3 8B 为 $32:8$，每 4 个 Query 头共享 1 组 KV），几乎不掉精度却把 KV Cache 显存和解码带宽直接砍掉 $4\text{–}8\times$（详见第 11 章）。
+        </p>
+
+        <h2 id="rope-position">5.4 位置编码与 RoPE：复平面上的相对位移时钟</h2>
+        <p>
+          仔细检查上面的无掩码 Self-Attention 公式，你会发现一个惊人的性质——<strong>置换等变性（Permutation Equivariance）</strong>：若把输入序列的行按任意置换矩阵 $\boldsymbol{\Pi}$ 打乱，输出只是同样的向量按 $\boldsymbol{\Pi}$ 重排（$f(\boldsymbol{\Pi}\mathbf{X}) = \boldsymbol{\Pi}f(\mathbf{X})$）。
+          也就是说，Self-Attention 天生把句子当成一个<strong>无序集合（Bag of Vectors）</strong>！它分不清 <code>"malloc then free"</code> 与 <code>"free then malloc"</code> 的致命顺序差异。
+        </p>
+
+        <h3>为什么加法位置编码（Absolute / Sinusoidal）被时代淘汰？</h3>
+        <p>
+          2017 年原版 Transformer 和 GPT-2 的做法是给每个输入向量直接「加」一个位置向量：$\tilde{\mathbf{x}}_m = \mathbf{x}_m + \mathbf{p}_m$。但展开点积打分（记 $\mathbf{A} = \mathbf{W}_q \mathbf{W}_k^\top / \sqrt{d_h}$）后，会出现四个交叉项：
+        </p>
+        $$(\mathbf{x}_m + \mathbf{p}_m)^\top \mathbf{A} (\mathbf{x}_n + \mathbf{p}_n) = \mathbf{x}_m^\top \mathbf{A} \mathbf{x}_n + \underbrace{\mathbf{x}_m^\top \mathbf{A} \mathbf{p}_n + \mathbf{p}_m^\top \mathbf{A} \mathbf{x}_n}_{\text{内容与绝对位置强耦合}} + \mathbf{p}_m^\top \mathbf{A} \mathbf{p}_n.$$
+        <p>
+          一旦把同一段代码在上下文里整体往后平移 17 个位置，中间两个交叉项会产生 $O(1)$ 量级的剧烈漂移——模型记住了「绝对坐标」，却极难泛化到超出训练长度的新位置。
+        </p>
+
+        <h3>RoPE（Rotary Position Embeddings）：用正交旋转实现严格相对位置</h3>
+        <p>
+          真正决定语法和逻辑的，通常是两个词之间的<strong>相对距离 $m - n$</strong>（比如 <code>its</code> 往前数第 5 个词是主语），而不是它们恰好出现在文档第 12 字节还是第 512 字节。
+          <strong>RoPE（苏剑林等, 2021）</strong>提出了一个堪称艺术的几何构想：不再做加法，而是用依赖于位置的正交矩阵 $\mathbf{R}_m$ <strong>乘性地旋转</strong> Query 和 Key，使得内积天然只依赖相对距离 $m - n$：
+        </p>
+        $$\langle \mathbf{R}_m \mathbf{q},\, \mathbf{R}_n \mathbf{k} \rangle = \mathbf{q}^\top \mathbf{R}_m^\top \mathbf{R}_n \mathbf{k} = \mathbf{q}^\top \mathbf{R}_{n-m} \mathbf{k}.$$
+        <p>
+          在二维平面上，旋转矩阵 $R(\alpha) = \begin{bmatrix}\cos\alpha &amp; -\sin\alpha \\ \sin\alpha &amp; \cos\alpha\end{bmatrix}$ 天然满足群乘法 $R(m\theta)^\top R(n\theta) = R((n-m)\theta)$！
+          因此，RoPE 把每个 $d_h$ 维的 Query 和 Key 两两配对成 $d_h / 2$ 个二维子平面，对第 $i$ 对分量 $(x_{2i}, x_{2i+1})$ 在位置 $m$ 处施加角度 $m\theta_i$ 的平面旋转：
+        </p>
+        $$\begin{bmatrix} x'_{2i} \\ x'_{2i+1} \end{bmatrix} = \begin{bmatrix} \cos(m\theta_i) &amp; -\sin(m\theta_i) \\ \sin(m\theta_i) &amp; \cos(m\theta_i) \end{bmatrix} \begin{bmatrix} x_{2i} \\ x_{2i+1} \end{bmatrix}, \qquad \theta_i = \text{base}^{-2i/d_h} \quad (\text{默认 base}=10000).$$
+        <p>
+          这套几何等比频率序列就像一块<strong>多指针二进制时钟</strong>：
+        </p>
+        <ul>
+          <li>低索引对（$i=0, \theta_0 = 1\text{ rad/pos}$）像<strong>极速秒针</strong>，每走一个 Token 就猛转 $57^\circ$，精准分辨相邻 1–5 个词的局部语序；</li>
+          <li>高索引对（$i = d_h/2 - 1, \theta \approx 10^{-4}$）像<strong>超慢时针</strong>，跨越数千个 Token 才转过一角，专门负责捕捉长程段落依赖（Llama-3 和 Qwen3 为了支持 128K 长上下文，甚至把 <code>base</code> 拉大到 $5 \times 10^5$ 和 $10^6$ 来放慢时针转速）。</li>
+          <li><strong>三大系统红利</strong>：① 正交变换严格保持向量长度 $\|\mathbf{R}_m \mathbf{q}\|_2 = \|\mathbf{q}\|_2$，不破坏数值尺度；② <strong>仅旋转 Q 和 K，绝不旋转 V</strong>，确保检索回来的语义内容对全局平移严格不变；③ 零额外可学习参数，只需把 <code>cos/sin</code> 表在 FP32 下预计算缓存即可！</li>
+        </ul>
+
+        <!-- Viz 5B: RoPE 2D Rotation Explorer -->
+        <div class="viz-card" id="viz-rope">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 5B</span>
+              <h3 class="viz-title">RoPE 2D 平面旋转与相对位移不变性探索器</h3>
+            </div>
+            <p class="viz-subtitle">拖动位置 $m, n$ 和频率对索引 $i$，然后点击「同步平移 (m+3, n+3)」——你会看到蓝红两根向量同步旋转，但绿色相对夹角与 2D 内积纹丝不动！</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label for="rope-m">Query pos $m$</label>
+              <input id="rope-m" type="range" min="0" max="32" step="1" value="8">
+              <span class="viz-val" id="rope-m-val">8</span>
+            </div>
+            <div class="viz-control">
+              <label for="rope-n">Key pos $n$</label>
+              <input id="rope-n" type="range" min="0" max="32" step="1" value="3">
+              <span class="viz-val" id="rope-n-val">3</span>
+            </div>
+            <div class="viz-control">
+              <label for="rope-i">频率对 $i$</label>
+              <input id="rope-i" type="range" min="0" max="7" step="1" value="1">
+              <span class="viz-val" id="rope-i-val" style="min-width:110px;">1</span>
+            </div>
+            <button class="viz-btn primary" id="rope-shift-btn" type="button">↻ 同步平移 (m+3, n+3)</button>
+            <button class="viz-btn" id="rope-reset-btn" type="button">重置</button>
+          </div>
+          <div class="viz-stage">
+            <canvas id="rope-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">相对距离 m − n</div>
+              <div class="viz-metric-value accent" id="rope-m-dist">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">旋转角速度 θ_i</div>
+              <div class="viz-metric-value" id="rope-m-freq">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">相对旋转角 (m−n)θ_i</div>
+              <div class="viz-metric-value teal" id="rope-m-ang">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">2D 内积 ⟨R_m q, R_n k⟩</div>
+              <div class="viz-metric-value coral" id="rope-m-dot">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="code-verification">5.5 原生 PyTorch 实现与 PyTorch SDPA 数值对齐</h2>
+        <p>
+          我们把 RoPE 与多头因果自注意力整合进 <code>code/ch05_attention_rope.py</code>，并做三项硬核系统验证：
+          (1) RoPE 平移 500 位后的内积误差 vs 加法正弦编码的漂移；
+          (2) 手写 <code>CausalSelfAttention</code> 与 PyTorch 内置高性能内核 <code>F.scaled_dot_product_attention(..., is_causal=True)</code> 的逐元素最大偏差（要求 $\lt 10^{-5}$）；
+          (3) 扰动最后一个 Token 时，验证先前所有位置的输出变化严格为 <code>0.00e+00</code>（零未来信息泄漏）。
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch05_attention_rope.py · RoPE + Multi-Head CausalSelfAttention 核心代码</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">def precompute_rope_freqs(max_seq_len: int, head_dim: int, base: float = 10000.0, device=None):
+    pos = torch.arange(max_seq_len, dtype=torch.float32, device=device)
+    freqs = base ** (-torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim)
+    angles = torch.outer(pos, freqs)  # (max_seq_len, head_dim // 2)
+    return torch.cos(angles), torch.sin(angles)
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -&gt; torch.Tensor:
+    T = x.shape[-2]
+    c = cos[:T].to(x.dtype)[None, None, :, :]
+    s = sin[:T].to(x.dtype)[None, None, :, :]
+    x_even, x_odd = x[..., 0::2], x[..., 1::2]
+    return torch.stack((x_even * c - x_odd * s, x_even * s + x_odd * c), dim=-1).flatten(-2)
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, max_seq_len: int = 512):
+        super().__init__()
+        self.n_heads, self.head_dim = n_heads, d_model // n_heads
+        self.w_qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.w_o = nn.Linear(d_model, d_model, bias=False)
+        cos, sin = precompute_rope_freqs(max_seq_len, self.head_dim)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
+    def forward(self, x: torch.Tensor, use_sdpa: bool = False):
+        B, T, D = x.shape
+        q, k, v = self.w_qkv(x).chunk(3, dim=-1)
+        q, k, v = (u.view(B, T, self.n_heads, self.head_dim).transpose(1, 2) for u in (q, k, v))
+        q, k = apply_rope(q, self.rope_cos, self.rope_sin), apply_rope(k, self.rope_cos, self.rope_sin)
+        if use_sdpa:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            weights = None
+        else:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            mask = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))
+            scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+            weights = F.softmax(scores, dim=-1)
+            y = weights @ v
+        return self.w_o(y.transpose(1, 2).contiguous().view(B, T, D)), weights</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · uv run --no-project --python 3.12 --with torch python llm-book/code/ch05_attention_rope.py</span>
+            <pre>=== 1. RoPE 正交保范性与相对位移不变性验证 ===
+||q||_2 = 8.188415, ||R_12 q||_2 = 8.188415 (norm diff = 0.00e+00)
+Base dot &lt;R_12 q, R_5 k&gt; (m - n = 7): -1.005968
+  shift +1   -&gt; &lt;R_13  q, R_6   k&gt; = -1.005969  |diff| = 8.34e-07
+  shift +17  -&gt; &lt;R_29  q, R_22  k&gt; = -1.005967  |diff| = 1.07e-06
+  shift +128 -&gt; &lt;R_140 q, R_133 k&gt; = -1.005962  |diff| = 5.60e-06
+  shift +500 -&gt; &lt;R_512 q, R_505 k&gt; = -1.005994  |diff| = 2.59e-05
+Contrast (Additive Sinusoidal, shift +17): |diff| = 3.116 (O(1) drift!)
+
+=== 2. CausalSelfAttention 手写实现 vs PyTorch SDPA 数值对齐 ===
+Input shape: (2, 16, 128) -&gt; Output shape: (2, 16, 128)
+Attention weights shape: (2, 4, 16, 16) (B, H, T, T)
+max |manual - F.scaled_dot_product_attention| = 1.49e-07 (&lt; 1e-5 PASSED: True)
+Upper-triangle max weight (future leak check) = 0.00e+00
+Perturb token t=15 by +100 -&gt; max change on t&lt;=14 = 0.00e+00
+
+=== 3. 1/sqrt(d_h) 缩放方差对比（随机 N(0,1) Q/K） ===
+  d_h= 16 | unscaled std= 4.00, H=1.14 nats | scaled std=1.00, H=3.02 nats
+  d_h= 64 | unscaled std= 7.99, H=0.50 nats | scaled std=1.00, H=3.01 nats
+  d_h=256 | unscaled std=16.01, H=0.23 nats | scaled std=1.00, H=3.01 nats</pre>
+          </div>
+        </div>
+        <p>
+          手写实现与 PyTorch 底层融合 SDPA 内核的最大误差仅 <strong><code>1.49e-07</code></strong>（FP32 机器精度级别）！而第 3 段实验完美印证了理论：不除以 $\sqrt{d_h}$ 时，$d_h=256$ 下打分标准差飙到 <code>16.01</code>、熵崩塌至 <code>0.23 nats</code>；加上缩放后，无论头宽如何变化，标准差稳稳锁在 <code>1.00</code>、熵稳在 <code>3.01 nats</code>。
+        </p>
+
+        <h2 id="quiz-ch05">5.6 本章自测（3 题）</h2>
+        <section class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 在 <code>CausalSelfAttention.forward</code> 里，把多头合并回 <code>(B, T, D)</code> 时为什么要写 <code>y.transpose(1, 2).contiguous().view(B, T, D)</code>，直接 <code>.view()</code> 会发生什么？</summary>
+            <div class="quiz-answer">
+              <p>
+                回顾第 1 章的 Stride 内存布局！<code>y</code> 的形状是 <code>(B, H, T, d_h)</code>，调用 <code>.transpose(1, 2)</code> 只交换了第 1、2 维的元数据步长（零拷贝视图），逻辑形状变成 <code>(B, T, H, d_h)</code>，但底层内存仍按 <code>H</code> 在外、<code>T</code> 在内排布，不再是行主序连续（non-contiguous）的。此时直接调用 <code>.view(B, T, D)</code> 会触发 PyTorch 的 <code>RuntimeError</code>；必须调用 <code>.contiguous()</code> 重排一次显存（或使用 <code>.reshape(B, T, D)</code> 在底层自动触发拷贝）。
+              </p>
+            </div>
+          </details>
+          <details class="quiz-item">
+            <summary>Q2. 为什么 RoPE 只施加在 Query 和 Key 上，而绝不施加在 Value 上？如果顺手也把 Value 旋转了会破坏什么性质？</summary>
+            <div class="quiz-answer">
+              <p>
+                Attention 权重只由内积 $\langle \mathbf{R}_m \mathbf{q}_m, \mathbf{R}_n \mathbf{k}_n \rangle = \mathbf{q}_m^\top \mathbf{R}_{n-m} \mathbf{k}_n$ 决定，它已经严格具备平移不变性。如果也对 Value 施加 $\mathbf{R}_n \mathbf{v}_n$，那么输出加权和 $\sum_n \alpha_{mn} \mathbf{R}_n \mathbf{v}_n$ 将显式依赖绝对位置 $n$——同一句代码出现在第 10 个位置还是第 500 个位置，下游 FFN 收到的特征向量会被转到完全不同的方向，彻底破坏平移不变性！
+              </p>
+            </div>
+          </details>
+          <details class="quiz-item">
+            <summary>Q3. 某 Transformer 层隐藏宽度 $D = 4096$，序列长度 $T$ 从 $1{,}024$ 增长到 $32{,}768$。注意力层的线性投影（$8TD^2$）和核心点积混合（$4T^2D$）谁占主导？大约在什么 $T$ 处发生拐点？</summary>
+            <div class="quiz-answer">
+              <p>
+                令 $4 T^2 D = 8 T D^2$，立即解得拐点在 <strong>$T = 2D$</strong>。对于 $D = 4096$，拐点是 $T = 8{,}192$。
+                在 $T = 1{,}024$ 时，投影占 $89\%$、点积核心仅占 $11\%$；但当 $T = 32{,}768$ 时，$T = 8D$，二次方核心算力变成了投影算力的 <strong>4 倍</strong>，且如果像本章手写版那样把 $(B, H, T, T)$ 矩阵完整写进 HBM，单层显存就高达数十 GB——这直接引出了第 7 章的 <strong>FlashAttention 分块融合</strong>。
+              </p>
+            </div>
+          </details>
+        </section>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

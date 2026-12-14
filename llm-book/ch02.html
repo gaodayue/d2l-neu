@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 2 章：Autograd 计算图与 AdamW · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch02.js"></script>
+</head>
+<body data-chapter="ch02">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 2 章 · Autograd 计算图与 AdamW</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part I · Chapter 02</div>
+          <h1>Autograd 计算图与 AdamW</h1>
+          <p class="chapter-lead">
+            “神经网络在学习”并不是什么神秘魔法——本质上，它是在几十亿维参数空间里求解一个数值优化问题。本章用系统工程师最熟悉的语言拆解整个训练闭环：把反向传播（Backpropagation）看作<strong>动态 DAG 的拓扑逆序求导</strong>，把 AdamW 看作<strong>带低通滤波与按坐标缩放的状态机</strong>，最后算清大模型训练惊人的显存账本。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 45 分钟</span>
+            <span class="meta-pill">🐍 <code>code/ch02_autograd_optim.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式可视化实验</span>
+          </div>
+        </header>
+
+        <h2 id="what-is-learning">2.1 什么是“学习”？从标量 Loss 到反向微分</h2>
+        <p>
+          如果剥去所有术语包装，一个大语言模型 $f_\theta(x)$ 不过是一个带有 $\Phi$ 个可调浮点数（称为<strong>参数 Parameters</strong>，记作向量 $\theta \in \mathbb{R}^\Phi$）的巨型纯函数。给定输入数据 $x$ 与标准答案 $y$，我们定义一个衡量预测误差的标量函数——<strong>损失函数（Loss Function）</strong> $L(\theta) \in \mathbb{R}$。
+        </p>
+        <p>
+          所谓“训练”，就是反复做以下三步循环，把 $L(\theta)$ 一路降到谷底：
+        </p>
+        <ol>
+          <li><strong>Forward（前向传播）</strong>：把一批数据送进 $f_\theta(x)$，算出当前标量损失 $L$。</li>
+          <li><strong>Backward（反向传播）</strong>：计算损失对<strong>每一个参数</strong>的偏导数向量——<strong>梯度（Gradient）</strong> $\nabla_\theta L = \left(\frac{\partial L}{\partial \theta_1}, \dots, \frac{\partial L}{\partial \theta_\Phi}\right)$。微积分告诉我们，$-\nabla_\theta L$ 正是函数值下降最快的局部方向。</li>
+          <li><strong>Step（优化器更新）</strong>：按某种步长规则沿负梯度方向微调所有参数 $\theta \leftarrow \theta - \eta \cdot \text{update}(\nabla_\theta L)$。</li>
+        </ol>
+
+        <div class="callout systems">
+          <div class="callout-title">🧠 为什么不能用数值差分求梯度？Reverse-Mode AD 的复杂度奇迹</div>
+          <p>
+            系统工程师可能会想到用数值差分 $\frac{L(\theta + \epsilon e_i) - L(\theta)}{\epsilon}$ 估算导数。但别忘了 $\Phi$ 在 LLM 里动辄 <strong>80 亿</strong>：数值差分每求一个偏导就得重跑一次前向传播，算完整个梯度需要 80 亿次前向！而深度学习用的 <strong>Reverse-Mode Automatic Differentiation（反向自动微分 / Backpropagation）</strong>，利用标量输出 $L \in \mathbb{R}^1$ 的结构优势，<strong>只需 1 次反向遍历</strong>（计算量约等于前向传播的 $2\times$），就能精确算出全部 80 亿个参数的偏导数。
+          </p>
+        </div>
+
+        <h2 id="autograd-dag">2.2 Autograd：动态 DAG 录制与拓扑逆序链式求导</h2>
+        <p>
+          PyTorch 的 <code>Autograd</code> 引擎可以完全类比成编译器里的<strong>动态 SSA 计算图录制器（Tape）</strong>：
+        </p>
+        <ul>
+          <li><strong>前向录制阶段</strong>：当张量开启 <code>requires_grad=True</code> 时，你执行的每一次算子（加、乘、矩阵乘、激活函数）不仅会算出结果张量，还会在幕后往一张有向无环图（DAG）里追加一个节点 <code>grad_fn</code>，记录“我是谁算出来的”以及“反向求导需要缓存的输入张量”。</li>
+          <li><strong>反向传播阶段</strong>：当你对最终标量调用 <code>loss.backward()</code>，引擎对整张 DAG 做一次<strong>拓扑逆序（Reverse Topological Order）</strong>遍历。从终点 $\frac{\partial L}{\partial L} = 1$ 出发，每个节点只需知道自己那一个基础算子的<strong>局部导数规则</strong>，把上游传回来的梯度乘上局部导数，累加（<code>+=</code>）推给自己的父节点：</li>
+        </ul>
+        $$
+        \frac{\partial L}{\partial u} = \sum_{v \in \text{consumers}(u)} \frac{\partial L}{\partial v} \cdot \frac{\partial v}{\partial u}
+        $$
+        <p>
+          留意公式里的求和符号 $\sum$：在 DAG 里，如果某个权重节点 $u$ 同时被多个下游分支复用（例如共享权重、残差连接或循环展开），它的总梯度就是所有下游传回梯度之和。这也是底层实现中必须写 <code>parent.grad += local_grad * out.grad</code> 而非覆盖赋值 <code>=</code> 的根本原因。
+        </p>
+
+        <!-- Viz 2A -->
+        <div class="viz-card" id="viz-autograd">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 2A</span>
+              <h3 class="viz-title">Interactive Computation Graph &amp; Backprop Stepper（计算图前反向步进器）</h3>
+            </div>
+            <p class="viz-subtitle">以最小回归计算图 $L = (w \cdot x + b - y)^2$ 为例，拖动输入滑块并单步执行 Forward / Backward，观察激活值（蓝）与梯度（珊瑚红）如何沿 DAG 流动。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label>w</label>
+              <input type="range" min="-3" max="3" step="0.1" value="0.8" data-ag="w" style="width:76px">
+              <span class="viz-val" data-ag-val="w">0.8</span>
+            </div>
+            <div class="viz-control">
+              <label>x</label>
+              <input type="range" min="-3" max="3" step="0.1" value="2.0" data-ag="x" style="width:76px">
+              <span class="viz-val" data-ag-val="x">2.0</span>
+            </div>
+            <div class="viz-control">
+              <label>b</label>
+              <input type="range" min="-3" max="3" step="0.1" value="-0.5" data-ag="b" style="width:76px">
+              <span class="viz-val" data-ag-val="b">-0.5</span>
+            </div>
+            <div class="viz-control">
+              <label>y</label>
+              <input type="range" min="-3" max="3" step="0.1" value="3.0" data-ag="y" style="width:76px">
+              <span class="viz-val" data-ag-val="y">3.0</span>
+            </div>
+            <div style="display:flex;gap:6px;margin-left:auto;">
+              <button class="viz-btn primary" type="button" data-ag-btn="fwd">前向单步</button>
+              <button class="viz-btn" type="button" data-ag-btn="bwd">反向单步</button>
+              <button class="viz-btn" type="button" data-ag-btn="play">▶ 自动演示</button>
+              <button class="viz-btn" type="button" data-ag-btn="reset">重置</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas></canvas>
+            <div style="margin-top:10px;font-size:13px;color:var(--ink-secondary);line-height:1.6;" data-m="explain"></div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">当前阶段</div>
+              <div class="viz-metric-value coral" data-m="stage">Backward 4/4</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">标量损失 L</div>
+              <div class="viz-metric-value accent" data-m="loss">3.610</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">权重梯度 ∂L/∂w</div>
+              <div class="viz-metric-value coral" data-m="dw">-7.60</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">偏置梯度 ∂L/∂b</div>
+              <div class="viz-metric-value coral" data-m="db">-3.80</div>
+            </div>
+          </div>
+        </div>
+
+        <p>
+          没有什么比亲手写一遍更能打破黑盒恐惧。下面仅用 <strong>35 行纯 Python</strong> 实现一个完整的标量 DAG Autograd 引擎 <code>Value</code>，包含扇出节点（权重 <code>w</code> 同时出现在预测项和正则项里），并与 PyTorch 官方 <code>torch.autograd</code> 逐位对拍：
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch02_autograd_optim.py · Part 1：35 行手写 DAG Autograd vs torch.autograd</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">class Value:
+    def __init__(self, data, children=(), op=""):
+        self.data, self.grad = float(data), 0.0
+        self._backward = lambda: None
+        self._prev = set(children)
+
+    def __add__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data + other.data, (self, other), "+")
+        def _backward():
+            self.grad += 1.0 * out.grad
+            other.grad += 1.0 * out.grad
+        out._backward = _backward
+        return out
+
+    def __mul__(self, other):
+        other = other if isinstance(other, Value) else Value(other)
+        out = Value(self.data * other.data, (self, other), "*")
+        def _backward():
+            self.grad += other.data * out.grad
+            other.grad += self.data * out.grad
+        out._backward = _backward
+        return out
+
+    def __pow__(self, power):
+        out = Value(self.data ** power, (self,), f"**{power}")
+        def _backward():
+            self.grad += (power * (self.data ** (power - 1))) * out.grad
+        out._backward = _backward
+        return out
+
+    def __sub__(self, other):
+        return self + (other * -1.0 if isinstance(other, Value) else Value(-other))
+
+    def backward(self):
+        topo, visited = [], set()
+        def build(v):
+            if v not in visited:
+                visited.add(v)
+                for c in v._prev:
+                    build(c)
+                topo.append(v)
+        build(self)
+        self.grad = 1.0
+        for node in reversed(topo):
+            node._backward()
+
+# 验证扇出 DAG: L = (w * x + b - y)^2 + 0.1 * w^2
+w_v, x_v, b_v, y_v = Value(0.8), Value(2.0), Value(-0.5), Value(3.0)
+loss_v = (w_v * x_v + b_v - y_v) ** 2 + (w_v ** 2) * 0.1
+loss_v.backward()</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 1. 手写 35 行 Value DAG Autograd vs torch.autograd ===
+Forward loss: Value=3.674000 | Torch=3.674000
+  dL/dw: Value=-7.440000 | Torch=-7.440000 | diff=5.72e-08
+  dL/dx: Value=-3.040000 | Torch=-3.040000 | diff=3.81e-08
+  dL/db: Value=-3.800000 | Torch=-3.800000 | diff=4.77e-08</pre>
+          </div>
+        </div>
+
+        <h2 id="autograd-memory-pitfalls">2.3 计算图内存生命周期与两大工程坑</h2>
+        <p>
+          看懂了 <code>Value.__mul__</code> 里的那句 <code>self.grad += other.data * out.grad</code>，你瞬间就能理解深度学习系统最核心的一条内存规律：<strong>为什么训练比推理吃显存得多？</strong>
+        </p>
+        <p>
+          在推理（Inference）模式下，算完第 $k$ 层的输出，第 $k-1$ 层的输入缓冲就可以立刻复用或释放，显存占用只需容纳一两层的临时缓冲。但在训练的前向传播中，为了稍后能算出 <code>other.data * out.grad</code>，Autograd 必须把<strong>每一层的中间激活张量（Saved Activations）全部钉死在显存里</strong>，直到整张计算图走完反向传播！
+        </p>
+        <p>
+          这套显存生命周期管理直接衍生出 PyTorch 的三个必知规则：
+        </p>
+        <ul>
+          <li><strong>默认消费即释放（One-Shot Graph）</strong>：调用一次 <code>loss.backward()</code> 后，PyTorch 会立刻销毁所有缓存的中间激活缓冲来归还显存。如果你对同一个 <code>loss</code> 连续调用两次 <code>.backward()</code>，就会立刻抛出 <code>RuntimeError</code>（除非显式传入 <code>retain_graph=True</code>）。</li>
+          <li><strong>梯度默认累加（必须显式 <code>zero_grad()</code>）</strong>：为了支持 <strong>Gradient Accumulation（梯度累积）</strong>——即显存塞不下 <code>batch=512</code> 时，把 8 个 <code>microbatch=64</code> 的梯度直接累加到同一份 <code>.grad</code> 缓冲再统一更新——PyTorch 每次反向都会往叶节点的 <code>.grad</code> 里 <code>+=</code>。忘记在每步前调用 <code>optimizer.zero_grad(set_to_none=True)</code> 是新手头号 Bug。</li>
+          <li><strong>推理/评估务必关闭录制</strong>：在验证集评测或生成 Token 时，必须包一层 <code>with torch.no_grad():</code>（或开销更低的 <code>torch.inference_mode()</code>），彻底跳过 DAG 构建与激活缓存。</li>
+        </ul>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch02_autograd_optim.py · Part 2：梯度累加与计算图释放实测</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">w = torch.tensor([2.0], requires_grad=True)
+
+# 坑 A: 忘记 zero_grad() —— 梯度默认累加 (+=)
+for step in range(1, 3):
+    loss = (w * 3.0 - 1.0) ** 2
+    loss.backward()
+    print(f"  [未清零] 第 {step} 次 backward 后 w.grad = {w.grad.item():.2f} (理论单步=30.00)")
+w.grad.zero_()
+((w * 3.0 - 1.0) ** 2).backward()
+print(f"  [已清零] zero_grad() 后重新 backward: w.grad = {w.grad.item():.2f}")
+
+# 坑 B: 中间激活默认在第一次 backward 后立刻释放
+x = torch.tensor([3.0], requires_grad=True)
+z = (x * x) * 2.0
+z.backward()
+z.backward()  # RuntimeError!</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 2. PyTorch Autograd 两大高频坑: 梯度累加 &amp; 中间图释放 ===
+  [未清零] 第 1 次 backward 后 w.grad = 30.00 (理论单步=30.00)
+  [未清零] 第 2 次 backward 后 w.grad = 60.00 (理论单步=30.00)
+  [已清零] zero_grad() 后重新 backward: w.grad = 30.00
+  [重复 backward 报错] RuntimeError: Trying to backward through the graph a second time (or directly access sav...</pre>
+          </div>
+        </div>
+
+        <h2 id="sgd-momentum-adamw">2.4 从 SGD 到 Momentum 再到 AdamW</h2>
+        <p>
+          拿到了精确梯度 $g_t = \nabla_\theta L(\theta_t)$，该怎么更新参数？在实际训练中，由于语料库高达数万亿 Token，我们每次只随机采样一个小批次（<strong>Minibatch</strong>，如 64–2048 条序列）来估算梯度——这既让单步计算能够打满 GPU Tensor Core，又引入了随机采样噪声。最朴素的更新规则叫 <strong>SGD（Stochastic Gradient Descent）</strong>：
+        </p>
+        $$
+        \theta_{t+1} = \theta_t - \eta \, g_t
+        $$
+        <p>
+          其中 $\eta$ 是<strong>学习率（Learning Rate）</strong>。但真实深度网络的损失地形绝不是对称的圆碗，而是一条条极其狭长的峡谷（高<strong>条件数 Condition Number $\kappa = L_{\max}/L_{\min}$</strong>）：某些参数方向极其陡峭，另一些方向却平坦如沙漠。比如函数 $f(x, y) = 0.05 x^2 + 2.5 y^2$ 中，$y$ 方向的曲率是 $x$ 方向的 <strong>50 倍</strong>！
+        </p>
+        <ul>
+          <li><strong>SGD 的两难</strong>：为了不在陡峭的 $y$ 方向发散，学习率受限于 $\eta \lt 2 / L_y = 0.40$；但被迫压低 $\eta$ 后，平缓的 $x$ 方向每步只能挪动微小的几毫米，同时 $y$ 方向还在峡谷两岸剧烈“之”字形弹跳。</li>
+          <li><strong>SGD + Momentum（动量，低通滤波加速）</strong>：引入指数移动平均速度状态 $v_t$：
+            $$v_t = \beta v_{t-1} + g_t, \qquad \theta_{t+1} = \theta_t - \eta v_t$$
+            在系统信号处理的视角里，这就是对梯度序列做<strong>一阶 IIR 低通滤波</strong>：陡峭方向正负交替的高频震荡相互抵消，而平缓方向同号一致的梯度不断叠加蓄能，像重球一样冲下峡谷。</li>
+          <li><strong>AdamW（按坐标自适应预处理 + 解耦权重衰减）</strong>：大语言模型里不同参数的梯度尺度能差出 3–4 个数量级（高频词 Embedding 每步都被更新，生僻词几十步才被命中一次），统一的全局学习率根本照顾不过来。<strong>Adam</strong> 为<strong>每一个参数坐标独立维护两个状态</strong>：一阶动量 $m_t$（梯度均值）和二阶能量 $v_t$（梯度平方的指数移动平均），经偏差修正后用 $\sqrt{\hat{v}_t}$ 对每个坐标单独做归一化缩放——相当于实时估算对角线 Hessian 曲率并做对角预处理！</li>
+        </ul>
+
+        <p>
+          至于 <strong>AdamW</strong> 末尾的 <strong>W</strong>，代表 <strong>Decoupled Weight Decay（解耦权重衰减）</strong>。传统 L2 正则化直接把 $\frac{\lambda}{2}\|\theta\|^2$ 加进 Loss，在 Adam 里正则项梯度 $\lambda \theta$ 会一起被 $\sqrt{\hat{v}_t}$ 除掉，导致梯度越大的权重受到的衰减反而越弱。AdamW 把权重衰减彻底从自适应分母中剥离出来，先直接乘 $(1 - \eta\lambda)$ 收缩参数，再执行自适应更新：
+        </p>
+        $$
+        \begin{aligned}
+        \theta_t &\leftarrow \theta_{t-1}(1 - \eta \lambda) \\
+        m_t &= \beta_1 m_{t-1} + (1 - \beta_1) g_t, \qquad v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2 \\
+        \hat{m}_t &= \frac{m_t}{1 - \beta_1^t}, \qquad \hat{v}_t = \frac{v_t}{1 - \beta_2^t} \\
+        \theta_t &\leftarrow \theta_t - \eta \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}
+        \end{aligned}
+        $$
+
+        <div class="callout insight">
+          <div class="callout-title">💡 LLM 工业界默契：AdamW 超参与权重衰减豁免清单</div>
+          <p>
+            现代 LLM 预训练（GPT-3 / Llama / DeepSeek）几乎清一色采用 AdamW，经典配置为 $\beta_1 = 0.9$、$\beta_2 = 0.95$（比默认的 $0.999$ 遗忘更快，更能应对训练早期的分布剧变）、$\epsilon = 10^{-8}$、$\lambda = 0.1$。注意一个工程细节：<strong>只对二维矩阵权重（Linear / Embedding）施加 Weight Decay</strong>，而对 1D 的归一化缩放因子（RMSNorm / LayerNorm <code>weight</code>）和偏置 <code>bias</code> 设 <code>weight_decay = 0.0</code>。
+          </p>
+        </div>
+
+        <!-- Viz 2B -->
+        <div class="viz-card" id="viz-optim">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 2B</span>
+              <h3 class="viz-title">2D Optimization Landscape Playground（狭长山谷优化轨迹同台竞技）</h3>
+            </div>
+            <p class="viz-subtitle">在条件数 $\kappa = 50$ 的狭长椭圆山谷 $f(x, y) = 0.05 x^2 + 2.5 y^2$ 中同台对比 SGD、SGD+Momentum 与 AdamW。试试把学习率拖到 <code>0.42</code> 观察 SGD 瞬间爆炸，或点击画布任意位置更换起点！</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label>Learning Rate η</label>
+              <input type="range" min="0.05" max="0.45" step="0.01" value="0.34" data-op="lr">
+              <span class="viz-val" data-op-val="lr">0.34</span>
+            </div>
+            <div class="viz-control">
+              <label>Momentum β</label>
+              <input type="range" min="0.00" max="0.95" step="0.05" value="0.80" data-op="beta">
+              <span class="viz-val" data-op-val="beta">0.80</span>
+            </div>
+            <div style="display:flex;gap:6px;margin-left:auto;">
+              <button class="viz-btn primary" type="button" data-op-btn="play">▶ 播放</button>
+              <button class="viz-btn" type="button" data-op-btn="step">单步 +1</button>
+              <button class="viz-btn" type="button" data-op-btn="reset">重置</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">迭代步数 Step</div>
+              <div class="viz-metric-value accent" data-m="step">28 / 60</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">SGD Loss</div>
+              <div class="viz-metric-value coral" data-m="sgd">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Momentum Loss</div>
+              <div class="viz-metric-value" style="color:var(--amber);" data-m="mom">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">AdamW Loss</div>
+              <div class="viz-metric-value teal" data-m="adam">—</div>
+            </div>
+          </div>
+        </div>
+
+        <p>
+          下面用 10 行原生 PyTorch 向量化原地算子（<code>mul_</code>、<code>addcmul_</code>、<code>addcdiv_</code>）手写 AdamW，并与官方 <code>torch.optim.AdamW</code> 连续对拍 10 步，确认最大误差不到 $10^{-8}$：
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch02_autograd_optim.py · Part 3：手写 AdamW vs torch.optim.AdamW 精确对齐</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python"># 连续 10 步使用相同随机梯度，验证手写 AdamW 与官方实现逐位等价
+with torch.no_grad():
+    # Step 1: 解耦权重衰减（不经过自适应分母缩放）
+    w_our.mul_(1.0 - lr * wd)
+    # Step 2: 更新一阶动量 m_t 与二阶能量 v_t
+    m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+    v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+    # Step 3: 偏差修正（消除初始 m_0=v_0=0 的冷启动偏置）
+    m_hat = m / (1.0 - beta1 ** t)
+    v_hat = v / (1.0 - beta2 ** t)
+    # Step 4: 按坐标自适应步长更新
+    w_our.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=-lr)</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 3. 手写 AdamW vs torch.optim.AdamW 精确数值对齐 ===
+连续 10 步随机梯度更新后:
+  w_ref[:2, 0] = [-1.059867, 0.824738]
+  w_our[:2, 0] = [-1.059867, 0.824738]
+  最大逐元素误差 max |w_our - w_ref| = 7.451e-09 (&lt; 1e-6: True)</pre>
+          </div>
+        </div>
+
+        <h2 id="lr-schedule-and-memory">2.5 Cosine Warmup 学习率调度与训练显存账本</h2>
+        <p>
+          训练大模型时，学习率 $\eta$ 绝不是一个一成不变的常数，而是遵循<strong>先预热、再余弦衰减（Linear Warmup + Cosine Decay）</strong>的动态曲线：
+        </p>
+        $$
+        \eta(t) = \begin{cases}
+        \eta_{\max} \cdot \dfrac{t + 1}{T_{\text{warmup}}}, & t \lt T_{\text{warmup}} \\[8pt]
+        \eta_{\min} + \dfrac{1}{2}(\eta_{\max} - \eta_{\min})\left(1 + \cos\!\left(\pi \dfrac{t - T_{\text{warmup}}}{T - T_{\text{warmup}}}\right)\right), & t \ge T_{\text{warmup}}
+        \end{cases}
+        $$
+        <p>
+          这套调度背后有非常扎实的系统与统计直觉：
+        </p>
+        <ul>
+          <li><strong>为什么要 Warmup？</strong> 训练前几百步权重处于随机初始化状态，梯度方向剧烈跳动，且 AdamW 的二阶矩 $v_t$ 样本数极少、方差估计不准。如果第 1 步就直接上峰值学习率 $\eta_{\max}$，极易把深层激活推入饱和区引发早期 Loss Spike（尖刺）；线性预热让 $v_t$ 先热身稳定下来。</li>
+          <li><strong>为什么要衰减到 $\eta_{\min} \approx 0.1\,\eta_{\max}$？</strong> 早期大步长帮助模型跨过平坦高原快速探索全局，后期缩小学习率可以压缩 Minibatch 梯度噪声球的半径，让参数稳稳落入更低的谷底。近年来许多超大规模预训练（如 MiniCPM / DeepSeek）还会采用 <strong>WSD（Warmup–Stable–Decay）</strong>，方便随时从 Stable 平台分叉出不同算力预算的 Decay 分支。</li>
+        </ul>
+
+        <h3>系统工程师必背：训练显存的 16 Bytes/Param 法则</h3>
+        <p>
+          AdamW 的巨大威力并非免费午餐——它必须为<strong>每一个参数</strong>额外保存两份 FP32 优化器状态（$m_t$ 和 $v_t$）。结合第 1 章提到的 BF16 混合精度训练，让我们给一个 <strong>8B（$8 \times 10^9$ 参数）</strong>的大语言模型算一笔精确的静态显存账（单位 $1\text{ GiB} = 1024^3\text{ B}$）：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>静态张量成分（混合精度 BF16 + FP32 AdamW）</th>
+                <th>数据类型</th>
+                <th>每参数字节数</th>
+                <th>8B 模型占用 (GiB)</th>
+                <th>存在原因</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>模型前向/反向权重 $W_{\text{bf16}}$</td>
+                <td>BF16</td>
+                <td>2 B</td>
+                <td>14.90 GiB</td>
+                <td>在 Tensor Core 上执行高速 16-bit GEMM</td>
+              </tr>
+              <tr>
+                <td>反向梯度缓冲 $G_{\text{bf16}}$</td>
+                <td>BF16</td>
+                <td>2 B</td>
+                <td>14.90 GiB</td>
+                <td>存储 <code>backward()</code> 算出的各层梯度</td>
+              </tr>
+              <tr>
+                <td>FP32 主权重 Master Weights $W_{\text{fp32}}$</td>
+                <td>FP32</td>
+                <td>4 B</td>
+                <td>29.80 GiB</td>
+                <td>防止 BF16 粗尾数吃掉微小更新（第 1 章陷阱 B）</td>
+              </tr>
+              <tr>
+                <td>AdamW 一阶动量 $m_t$</td>
+                <td>FP32</td>
+                <td>4 B</td>
+                <td>29.80 GiB</td>
+                <td>梯度指数移动平均</td>
+              </tr>
+              <tr>
+                <td>AdamW 二阶能量 $v_t$</td>
+                <td>FP32</td>
+                <td>4 B</td>
+                <td>29.80 GiB</td>
+                <td>梯度平方移动平均（每坐标自适应缩放）</td>
+              </tr>
+              <tr>
+                <td><strong>静态显存合计（不含激活值！）</strong></td>
+                <td>—</td>
+                <td><strong>16 B/param</strong></td>
+                <td><strong>119.21 GiB</strong></td>
+                <td><strong>单卡 80 GB H100 直接爆显存（OOM）！</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          看懂这张表，你瞬间就明白了整个 Part III（第 8–9 章）分布式训练系统存在的全部理由：一个仅仅 16 GB 权重的 8B 模型，光静态训练状态就需要 <strong>~120 GiB</strong>，再加上随 Batch Size 和序列长度线性膨胀的前向激活缓存（Activations），单张 80 GB GPU 连装都装不下——这直接催生了 <strong>Activation Checkpointing（重计算换显存）</strong> 与 <strong>ZeRO / FSDP（把这 16 B/param 分片打散到多张 GPU 上）</strong>。
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch02_autograd_optim.py · Part 4：Cosine Warmup 曲线与 8B 显存账本输出</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">def cosine_warmup_lr(step, warmup_steps, total_steps, max_lr, min_lr):
+    if step &lt; warmup_steps:
+        return max_lr * (step + 1) / warmup_steps
+    progress = min(max((step - warmup_steps) / max(1, total_steps - warmup_steps), 0.0), 1.0)
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 4. Cosine Warmup 学习率调度与 8B 模型训练显存账本 ===
+Cosine Warmup LR 关键采样点:
+  step    0: 1.50e-06 | step   99: 1.50e-04 | step  199: 3.00e-04 | step  600: 2.68e-04
+  step 1100: 1.65e-04 | step 1600: 6.16e-05 | step 1999: 3.00e-05
+
+8B (8×10^9 参数) LLM 静态训练显存账本（1 GiB = 1024^3 B）:
+  训练配置                         | Bytes/Param |     静态显存 (GiB) | 构成拆解
+  --------------------------------------------------------------------------------------
+  纯 FP32 + SGD (无动量)           |        8 B  |       59.60 GiB | 4B 权重 + 4B 梯度
+  纯 FP32 + AdamW               |       16 B  |      119.21 GiB | 4B 权重 + 4B 梯度 + 4B m + 4B v
+  混合精度 BF16 + FP32 AdamW       |       16 B  |      119.21 GiB | 2B BF16权重 + 2B BF16梯度 + 4B FP32主权重 + 4B m + 4B v</pre>
+          </div>
+        </div>
+
+        <h2 id="quiz">2.6 本章自测</h2>
+        <div class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1：在手写 <code>Value</code> 计算图时，假设表达式是 <code>y = x * x</code>（同一个对象 <code>x</code> 作为乘法的左右两个输入）。如果反向规则写成了 <code>self.grad = other.data * out.grad</code> 而不是 <code>+=</code>，求出的 <code>x.grad</code> 会错在哪里？</summary>
+            <div class="quiz-answer">
+              <p>
+                因为 <code>self</code> 和 <code>other</code> 指向同一个 Python 对象 <code>x</code>，<code>self.grad = ...</code> 会先写入 <code>x.data * out.grad</code>，紧接着下一行 <code>other.grad = ...</code> 又用同样的值覆盖掉它，最终得到 $x$ 而不是正确的导数 $2x$！DAG 中只要存在多路扇出（Fan-out），反向传播就必须使用 <code>+=</code> 累加来自每条消费边的梯度贡献。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2：假设你的 8 卡节点上想训练一个 <strong>70B</strong>（$70 \times 10^9$ 参数）的 LLM，采用标准 BF16 混合精度 + FP32 AdamW。光静态参数、梯度和优化器状态一共需要多少 GB 显存？一张 80 GB H100 节点（8 卡共 640 GB）放得下吗？</summary>
+            <div class="quiz-answer">
+              <p>
+                套用 <strong>16 Bytes/Param</strong> 法则：$70 \times 10^9 \times 16\text{ B} = 1{,}120\text{ GB} \approx \mathbf{1{,}043\text{ GiB}}$。单机 8×80 GB H100 总显存只有 640 GB，<strong>连静态状态都装不下</strong>（还不算激活值！）。这就是为什么 70B 全量预训练至少需要 2 个以上 8 卡节点做跨机 FSDP/ZeRO-3 分片（见第 9 章），或者在微调阶段使用第 10 章的 <strong>LoRA</strong> 把需要优化器状态的可训练参数缩减到不到 1%。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3：为什么在单步 <code>loss.backward()</code> 之后，PyTorch 要立刻把前向缓存的激活张量释放掉？如果在内存极其紧张时，你连前向缓存都存不下，还能怎么“用算力换显存”？</summary>
+            <div class="quiz-answer">
+              <p>
+                因为这些激活值只在对应的那一次反向传播中用于计算局部导数（如乘法需要另一输入、ReLU 需要符号掩码），反向完成后立刻归还显存可以防止内存持续泄漏，让下一轮迭代复用同一块显存池。
+              </p>
+              <p>
+                如果前向激活本身就大到装不下，可以把若干层打包成一个检查点区间，前向时<strong>故意丢弃区间内的中间激活</strong>，等反向传播走到该区间时再重新执行一遍前向把激活“现算出来”——这就是第 8 章的 <strong>Activation Checkpointing（梯度检查点）</strong>，用约 +33% 的算力开销换取激活显存从 $O(L)$ 降到 $O(\sqrt{L})$。
+              </p>
+            </div>
+          </details>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

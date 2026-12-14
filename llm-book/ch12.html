@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 12 章 · LLM Serving：Continuous Batching 与 PagedAttention · LLM Systems</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch12.js"></script>
+</head>
+<body data-chapter="ch12">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 12 章 · LLM Serving 系统</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part IV · 后训练与生产级 Serving · Chapter 12</div>
+          <h1>LLM Serving：Continuous Batching 与 PagedAttention</h1>
+          <p class="chapter-lead">
+            欢迎来到整本教材最令系统程序员血脉偾张的终章。第 11 章解决了“单个请求跑得快”，但在真实生产集群里，每秒涌来数百个 Prompt 长度不同、输出长度不可预测的并发请求。现代推理引擎（vLLM、SGLang、TensorRT-LLM）的四大王牌，几乎全都是操作系统与分布式系统经典思想的华丽重生：用 <strong>Continuous Batching</strong> 消除批处理空转气泡，把 <strong>OS 虚拟内存分页与 Copy-on-Write</strong> 搬进 GPU 显存打造 <strong>PagedAttention</strong> 与 <strong>Prefix Caching</strong>，再用 <strong>Chunked Prefill</strong> 与 <strong>Prefill-Decode Disaggregation</strong> 彻底根治队头阻塞。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 50 min</span>
+            <span class="meta-pill">🐍 随书脚本 <code>code/ch12_serving_engine.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式可视化实验</span>
+            <span class="meta-pill">🎯 前置依赖：第 11 章</span>
+          </div>
+        </header>
+
+        <h2 id="serving-sla">12.1 线上服务的真实契约：TTFT、TPOT、ITL 与 Goodput</h2>
+        <p>
+          离线压测最容易欺骗工程师的指标就是“总吞吐（Throughput, tok/s）”。把 Batch 堆到 256，吞吐看起来很漂亮，但每个用户的请求可能要先排队 10 秒才蹦出第一个字，字与字之间还频繁卡顿。生产级 LLM Serving 必须用四项严格的服务水平指标（SLO）共同刻画用户体验：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>指标</th>
+                <th>工程定义</th>
+                <th>决定因素</th>
+                <th>典型交互 SLO</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>TTFT</strong> (Time to First Token)</td>
+                <td>从请求到达至收到第 1 个输出 Token 的耗时</td>
+                <td>排队等待时间 + Prefill 计算时间</td>
+                <td>$\le 0.3\text{ s} \sim 1.5\text{ s}$</td>
+              </tr>
+              <tr>
+                <td><strong>TPOT</strong> (Time per Output Token)</td>
+                <td>排除首字后，平均每生成一个 Token 的耗时</td>
+                <td>Decode 带宽瓶颈、批大小与 KV 读取量</td>
+                <td>$\le 20 \sim 50\text{ ms}$</td>
+              </tr>
+              <tr>
+                <td><strong>ITL</strong> (Inter-Token Latency)</td>
+                <td>任意相邻两个输出 Token 之间的实时间隔（关注 P99）</td>
+                <td>是否被长 Prompt Prefill 抢占造成卡顿</td>
+                <td>P99 $\le 80 \sim 120\text{ ms}$</td>
+              </tr>
+              <tr>
+                <td><strong>Goodput（有效吞吐）</strong></td>
+                <td>同时满足 TTFT 与 TPOT/ITL 延迟契约的最大请求速率（req/s）</td>
+                <td>排队论拐点之前的系统综合调度效率</td>
+                <td>$\ge 90\%$ 请求达标</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          根据排队论中的利特尔法则（$L = \lambda W$）与 M/G/1 均值等待公式 $W_q = \frac{\lambda \mathbb{E}[S^2]}{2(1 - \rho)}$，当到达率逼近系统容量（利用率 $\rho \to 1$）时，TTFT 会沿着垂直陡坡冲天而起——过了拐点之后，原始吞吐看似依然满载，但 <strong>Goodput 瞬间归零</strong>！因此 Serving 引擎设计的核心使命是：<strong>在不破坏 P99 延迟契约的前提下，把并发容量和 Goodput 推到硬件物理极限</strong>。
+        </p>
+
+        <h2 id="continuous-batching">12.2 从 Static Batching 到 Iteration-Level Continuous Batching</h2>
+        <p>
+          传统 CV/NLP 模型使用<strong>请求级静态批处理（Static Batching）</strong>：凑齐 $B$ 个请求打成一个张量送进 GPU，一直运行到这一批里<strong>最长的那个请求</strong>输出 <code>&lt;EOS&gt;</code> 后，整批才统一返回并装载下一批。这对 LLM 是灾难性的：
+        </p>
+        <ul>
+          <li><strong>木桶效应与 GPU 气泡：</strong>假设 4 个请求的真实输出长度分别是 4、17、6、10 个 Token。短请求在第 4 步就已生成完毕，却必须继续占着 GPU Batch 槽位陪跑空转 13 步！若输出长度服从指数分布，静态批处理的理论槽位利用率只有 $U_{\text{static}} = \frac{\mathbb{E}[n]}{\mathbb{E}[\max_B n]} \approx \frac{1}{H_B}$（$B=8$ 时仅 $37\%$，超六成槽位在白烧电费）。</li>
+          <li><strong>严重排队延迟：</strong>刚到达的新请求即便有空槽也不能插队，只能干等整批最慢的长尾请求收尾，TTFT 暴涨。</li>
+        </ul>
+
+        <h3>Orca 与 vLLM 的突破：Iteration-Level 连续批处理</h3>
+        <p>
+          <strong>Continuous Batching（迭代级连续批处理）</strong>（Yu et al., OSDI 2022, Orca）把调度粒度从“整个请求”细化到了<strong>“单次前向迭代（Iteration）”</strong>：
+        </p>
+        <ol>
+          <li><strong>即时退出与无缝插队：</strong>每执行完一步 Decode，调度器立刻检查哪些请求吐出了 <code>&lt;EOS&gt;</code>，当场回收其槽位与 KV 显存，并在<strong>下一步迭代</strong>就把等待队列里的新请求无缝填进来。</li>
+          <li><strong>选择性批处理（Selective Batching）：</strong>不同请求处于不同历史长度（甚至同时混合 Prefill 与 Decode），怎么打成一个 Batch？核心洞察是：Transformer 里占绝大多数参数量的线性层（QKV 投影、Output 投影、SwiGLU MLP、RMSNorm）都是 <strong>Token-wise 无状态操作</strong>，直接把所有活跃请求的当前新 Token 拍平成一维变长列表 <code>[total_tokens, d]</code> 做一次大 GEMM 即可；只有 <strong>Attention 算子</strong>需要按各自序列 ID 与历史 KV Cache 分别计算！</li>
+        </ol>
+
+        <!-- Viz 12A -->
+        <div class="viz-card" id="viz-batching">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 12A</span>
+              <h3 class="viz-title">Static vs Continuous Batching 并发时间轴对比</h3>
+            </div>
+            <p class="viz-subtitle">4 个 GPU Batch 槽位处理 8 个异构输出长度（3–18 Token）的请求。对比上方 Static Batching 满屏灰色 <code>IDLE BUBBLE</code> 空转气泡与下方 Continuous Batching 的紧密填装效果。</p>
+          </div>
+          <div class="viz-controls">
+            <button class="viz-btn" id="batch-play-btn" type="button">▶ 播放对比</button>
+            <button class="viz-btn" id="batch-step-btn" type="button">单步 (+1 Iter)</button>
+            <button class="viz-btn" id="batch-reset-btn" type="button">重置</button>
+          </div>
+          <div class="viz-stage">
+            <canvas id="batch-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">Throughput (Static → Cont)</div>
+              <div class="viz-metric-value teal" id="batch-m-tps">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Avg Latency (Static → Cont)</div>
+              <div class="viz-metric-value accent" id="batch-m-lat">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">GPU Slot Utilization</div>
+              <div class="viz-metric-value teal" id="batch-m-util">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">当前步 / 总步数对比</div>
+              <div class="viz-metric-value" id="batch-m-steps">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="paged-attention">12.3 PagedAttention 与 Prefix Caching：把 OS 虚拟内存搬进 GPU</h2>
+        <p>
+          解决了算力调度气泡，下一个瞬间撞上的墙就是 <strong>GPU 显存碎片</strong>。如果每个请求的 KV Cache 都要求存放在一块连续的 PyTorch 张量 <code>[max_seq_len, H_kv, d_h]</code> 中，由于请求到达时我们根本不知道模型最终会吐出 20 个字还是 2,000 个字，引擎被迫按上限 $L_{\max}$ 提前预留一大片连续显存！vLLM 团队实测发现，早期推理系统里有高达 <strong>60%–80% 的 KV 显存</strong>被三类浪费吞噬：<strong>预留内部碎片</strong>（实际没用完的未来槽位）、<strong>外部碎片</strong>（释放后留下的零散空洞塞不下新大块）以及<strong>重复副本</strong>（多个请求共享同一段 System Prompt 却各存一份 KV）。
+        </p>
+
+        <h3>操作系统虚拟内存分页的完美映射</h3>
+        <p>
+          <strong>PagedAttention</strong>（Kwon et al., SOSP 2023, vLLM）彻底抛弃了“连续显存张量”的执念——这正是 60 年前操作系统用 <strong>Virtual Memory Paging（虚拟内存分页）</strong> 解决进程堆内存碎片的同一招！
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>OS 虚拟内存概念</th>
+                <th>PagedAttention / vLLM 对应机制</th>
+                <th>带来的系统红利</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>进程（Process）</td>
+                <td>单个并发推理请求（Sequence）</td>
+                <td>逻辑上看到连续增长的 Token 序列 $0, 1, \dots, \ell - 1$</td>
+              </tr>
+              <tr>
+                <td>物理页帧（Page Frame）</td>
+                <td>固定大小的 GPU 物理 KV 块（如每块 $B = 16$ 个 Token）</td>
+                <td>零外部碎片；所有块统一由 Free List $O(1)$ 分配回收</td>
+              </tr>
+              <tr>
+                <td>页表（Page Table）</td>
+                <td>每请求映射数组 <code>page_table[pos // B] → phys_id</code></td>
+                <td>物理块可在 HBM 离散存放，按需动态增长，内部碎片 $\lt 4\%$</td>
+              </tr>
+              <tr>
+                <td><code>fork()</code> + Copy-on-Write</td>
+                <td>引用计数 <code>ref_count</code> + 写时复制（CoW）</td>
+                <td>Parallel Sampling / Beam Search / Prefix Caching 零拷贝共享</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          在 PagedAttention 中，单个请求在最后一页平均只浪费 $\frac{B - 1}{2}$ 个 Token 槽位（例如 $B=16$ 时平均仅浪费 $7.5$ 个 Token，面对数百 Token 对话内部碎片低于 <strong>4%</strong>！）。同等显存池容量下，分页管理能承载的并发请求数比连续预留暴增 $G(B) = \frac{L_{\max}}{\bar{\ell} + (B-1)/2}$ 倍——从根源上把第 11 章的“免费批处理”天花板顶高数倍。
+        </p>
+
+        <h3>Automatic Prefix Caching 与 Copy-on-Write 引用计数</h3>
+        <p>
+          既然物理 KV 块已经通过页表与引用计数管理，一个极其强大的能力水到渠成：<strong>Automatic Prefix Caching（APC，vLLM 的链式块哈希缓存 / SGLang 的 RadixAttention 前缀树）</strong>。在线上对话、RAG 文档问答和 Agent 多轮工具调用中，成百上千个请求往往以完全相同的几千字 <code>System Prompt</code> 或长文档开头。只要满足四个前提——<strong>相同模型权重/LoRA 适配器、相同 KV 数据类型、从位置 0 开始逐 Token 完全一致（因 RoPE 依赖绝对位置）</strong>——就可以用整页内容的链式哈希 <code>hash(parent_hash, block_tokens)</code> 直接查表命中物理块，把 <code>ref_count += 1</code> 挂进新请求的 Page Table！
+        </p>
+        <div class="callout systems">
+          <div class="callout-title">🔧 三个必须刻进肌肉记忆的 Prefix Caching 系统边界条件</div>
+          <ul>
+            <li><strong>只缓存完整满页，绝不原地覆写共享块：</strong>若两条序列在最后一个未满块产生分叉（例如平行采样 Best-of-N），写入前发现 <code>ref_count &gt; 1</code> 必须触发 <strong>Copy-on-Write</strong>：申请一块新物理页、拷贝已有前缀槽位、旧块 <code>ref_count -= 1</code>，再写入新 Token。</li>
+            <li><strong>全命中时仍需重算最后 1 个 Prompt Token：</strong>即便整个 Prompt 100% 命中前缀缓存，也必须保留最后 1 个 Token 走一遍前向，否则拿不到预测第 1 个输出 Token 的 logits。</li>
+            <li><strong>多租户隔离（Cache Salt）：</strong>如果把不同租户的请求放进同一个全局前缀缓存池，攻击者可以通过测量 TTFT 快慢探测其他用户是否问过敏感前缀（计时侧信道攻击）。生产环境必须在块哈希键中混入租户级 <code>cache_salt</code> 与适配器 ID。</li>
+          </ul>
+        </div>
+
+        <!-- Viz 12B -->
+        <div class="viz-card" id="viz-paged">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 12B</span>
+              <h3 class="viz-title">PagedAttention 虚拟页表与物理显存块池分配器</h3>
+            </div>
+            <p class="viz-subtitle">点击添加共享 System Prompt 的请求、推进 Decode 观察跨页按需分配、释放最早请求检验引用计数回收，并切换 <code>Prefix Caching (CoW)</code> 开关对比物理块消耗与碎片率。</p>
+          </div>
+          <div class="viz-controls">
+            <button class="viz-btn primary" id="paged-add-btn" type="button">+ 新请求 (共享 System Prompt)</button>
+            <button class="viz-btn" id="paged-decode-btn" type="button">推进 Decode (+1 Token)</button>
+            <button class="viz-btn" id="paged-free-btn" type="button">释放最早请求</button>
+            <button class="viz-btn primary" id="paged-cow-btn" type="button">Prefix Caching (CoW): 开</button>
+            <button class="viz-btn" id="paged-reset-btn" type="button">重置</button>
+          </div>
+          <div class="viz-stage">
+            <canvas id="paged-canvas"></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">已用物理块 / 显存池</div>
+              <div class="viz-metric-value accent" id="paged-m-used">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Prefix Caching 节省块数</div>
+              <div class="viz-metric-value teal" id="paged-m-saved">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">连续预留浪费率 (Contiguous)</div>
+              <div class="viz-metric-value coral" id="paged-m-cwaste">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">PagedAttention 内部碎片</div>
+              <div class="viz-metric-value teal" id="paged-m-pwaste">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="chunked-and-disagg">12.4 根治队头阻塞：Chunked Prefill 与 Prefill-Decode Disaggregation</h2>
+        <p>
+          即便同时上了 Continuous Batching 与 PagedAttention，当线上突然涌入一个 8,192 Token 的超长代码分析请求时，同卡上正在顺畅解码的另外 30 个聊天请求会瞬间遭遇惨烈的<strong>队头阻塞（Head-of-Line Blocking）</strong>：整张 GPU 被长达数百毫秒的 Prefill 独占，30 个用户的 ITL P99 直接飙红！工业界用两层递进架构化解这一矛盾：
+        </p>
+
+        <h3>第一招：Chunked Prefill（分块预填充，Sarathi-Serve）</h3>
+        <p>
+          还记得第 11 章的算术强度吗？一个小批量 Decode 步是严重 Memory-Bandwidth-Bound 的，Tensor Core 大量算力闲置。<strong>Chunked Prefill</strong> 设定一个单步 Token 预算上限（例如 <code>max_num_batched_tokens = 512</code>），把 8,192 Token 的长 Prompt 切成 16 块，每次只塞进一小块（不超过“免费搭车容量” $c_{\text{free}} \approx \frac{\pi}{\mathcal{B}_{\text{HBM}}} - n_{\text{dec}}$）与当前活跃的 Decode Token 拼在同一批次执行！结果一箭双雕：长 Prompt 免费“蹭”了 Decode 步骤读进来的权重带宽，而正在 Decode 的用户几乎感受不到卡顿。
+        </p>
+
+        <h3>第二招：Prefill-Decode Disaggregation（PD 分离，DistServe / Splitwise / Mooncake）</h3>
+        <p>
+          在更大规模的多机多卡集群中，Chunked Prefill 仍有固有局限：Prefill 和 Decode 天生想要的<strong>并行切分策略与硬件配比完全相反</strong>——Prefill 渴求高算力与高张量并行（TP）压低 TTFT，不需要巨大 KV 池；Decode 渴求超大显存池、大 Batch 与数据并行（DP）摊薄带宽成本。把两者硬塞在同一组 GPU 上，互相干扰且无法各自最优伸缩。
+        </p>
+        <p>
+          <strong>Prefill-Decode Disaggregation（PD 分离）</strong> 干脆在物理集群层面拆出两座专职资源池：
+        </p>
+        <ul>
+          <li><strong>Prefill Pool（计算专池）：</strong>专心吃进用户 Prompt，高算力并行跑完 Prefill 生成 KV Cache 块，随后通过 <strong>NVLink / InfiniBand RDMA</strong>（借助 NIXL、Mooncake Transfer Engine 等零拷贝传输层）把生成的 KV 物理块高速推送到目标 Decode 节点，并通过 <code>scheduler.add(req, prefilled=True)</code> 移交控制权。</li>
+          <li><strong>Decode Pool（显存与带宽专池）：</strong>完全不受突发长 Prompt 干扰，专心以极稳的 TPOT / ITL 节奏批量吐字。更妙的是，传输可以按 Transformer 层级做<strong>逐层流水线掩盖（Layer-wise Pipelining）</strong>：当 Prefill 节点正在算第 $l+1$ 层时，后台 DMA 引擎同步把第 $l$ 层刚产出的 KV 块发往 Decode 节点。只要互联带宽满足 $\mathcal{B}_{\text{link}} \ge \frac{k_{\text{KV}} P_{\text{eff}}}{2N}$（在 NVLink 乃至 100–400 Gb/s RDMA 上轻松达标），跨机 KV 传输延迟几乎被 Prefill 计算完全藏匿！</li>
+        </ul>
+        <div class="callout warning">
+          <div class="callout-title">⚠ 架构权衡：PD 分离不是无脑银弹</div>
+          <p>
+            PD 分离的代价是两座池子都要各自存一份模型权重（缩减了 Decode 池可用 KV 显存），且如果互联带宽太窄（例如普通 10 Gb/s 以太网）或者集群卡数太少导致 P/D 节点配比失衡，整体 Goodput 反而可能不如单池 Chunked Prefill。真正的高手会根据业务的 <strong>Prompt/Output 长度比</strong> 与 <strong>TTFT / TPOT SLO 严苛度</strong> 动态决策：长上下文代码/文档分析 + 严格字间流畅度 SLO 是 PD 分离的主场；而短 Prompt、超长思维链（Reasoning）场景则需要把绝大多数 GPU 分配给 Decode 池。
+          </p>
+        </div>
+
+        <h2 id="code-practice">12.5 原生 PyTorch 实操：180 行迷你 vLLM Serving 引擎</h2>
+        <p>
+          完整脚本位于 <code>code/ch12_serving_engine.py</code>。我们用不足 200 行纯 Python + PyTorch 从零实现了 <code>PhysicalBlockAllocator</code>（管理真实 PyTorch KV 块池张量与 LIFO 空闲链）、带 <strong>Copy-on-Write</strong> 保护的 <code>append_token_cow()</code>、支持链式块哈希的 <code>PrefixCache</code>，并在 16 个异构长度请求（输出 5–44 Token、共享 System Prompt）上对比了 Static Batching 与 Continuous Batching 的真实指标：<strong>吞吐从 96.1 跃升至 172.1 tok/s（+79%）</strong>，平均 TTFT 从 <code>1025 ms</code> 暴降到 <code>311 ms</code>，GPU 槽位利用率从 <code>48.1%</code> 升至 <code>86.0%</code>，显存浪费率从连续预留的 <code>66.1%</code> 压至 PagedAttention 的 <code>4.3%</code>，Prefix Caching 更是省去了 <code>72.1%</code> 的重复 Prompt 计算！
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch12_serving_engine.py（核心片段 · 完整版共 225 行）</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">class PhysicalBlockAllocator:
+    """管理 GPU HBM 上的固定大小物理 KV 块池（等价于 OS 物理页帧分配器）"""
+
+    def __init__(self, num_blocks: int, block_size: int = 16, d_head: int = 32):
+        self.block_size = block_size
+        self.free_blocks = deque(range(num_blocks))
+        self.ref_counts = [0] * num_blocks
+        self.k_pool = torch.zeros(num_blocks, block_size, d_head)
+        self.v_pool = torch.zeros(num_blocks, block_size, d_head)
+
+    def alloc(self) -&gt; int:
+        bid = self.free_blocks.popleft()
+        self.ref_counts[bid] = 1
+        return bid
+
+    def free(self, bid: int) -&gt; None:
+        self.ref_counts[bid] -= 1
+        if self.ref_counts[bid] == 0:
+            self.free_blocks.appendleft(bid)  # LIFO 归还至栈顶
+
+def append_token_cow(req: Request, alloc: PhysicalBlockAllocator) -&gt; bool:
+    pos = req.current_len
+    blk_idx, offset = pos // alloc.block_size, pos % alloc.block_size
+    if blk_idx &gt;= len(req.page_table):
+        req.page_table.append(alloc.alloc())
+    elif alloc.ref_counts[req.page_table[blk_idx]] &gt; 1:
+        # 共享块写入触发 Copy-on-Write：分配新物理块并解除共享引用
+        old_bid = req.page_table[blk_idx]
+        new_bid = alloc.alloc()
+        alloc.k_pool[new_bid].copy_(alloc.k_pool[old_bid])
+        alloc.v_pool[new_bid].copy_(alloc.v_pool[old_bid])
+        alloc.free(old_bid)
+        req.page_table[blk_idx] = new_bid
+    bid = req.page_table[blk_idx]
+    alloc.k_pool[bid, offset].normal_()
+    req.generated += 1</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · uv run --no-project --python 3.12 --with torch python llm-book/code/ch12_serving_engine.py</span>
+            <pre>========================================================================
+Mini-vLLM Serving 引擎仿真: Static vs Continuous Batching + Paged KV
+========================================================================
+PagedAttention 页表非连续物理块映射: page_table = [5, 3, 1]
+  非连续 Gather vs 连续 KV 张量最大误差 = 0.0e+00 (比特级等价!)
+
+16 个异构请求 (输出长度 5~44 tokens, Batch Slot=4, 块大小 B=16) 对比结果:
+指标                       |  Static Batching |  Continuous Batching
+------------------------------------------------------------------------
+总完成迭代步数 (steps)        |              154 |                   86
+系统输出吞吐 (tok/s)         |             96.1 |                172.1
+平均 TTFT (ms)            |           1025.0 |                311.2
+P95  TTFT (ms)           |           1940.0 |                720.0
+平均 TPOT (ms/tok)        |             20.0 |                 20.0
+平均 E2E 延迟 (ms)         |           1375.0 |                661.2
+GPU Batch 槽位利用率       |            48.1% |                86.0%
+------------------------------------------------------------------------
+连续预分配 (L_max=512) 显存浪费率: 66.1%  -&gt;  PagedAttention (B=16) 内部碎片浪费率: 4.3%
+Automatic Prefix Caching 块命中率: 75.2% (免去 72.1% 的重复 Prompt Prefill 计算!)
+物理块池回收后不变量断言 (ref_count == 0, 无显存泄漏): PASS</pre>
+          </div>
+        </div>
+
+        <h2 id="self-check">12.6 本章自测（Systems Check）</h2>
+        <section class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 如果两段完全相同的长文档文本分别出现在请求 A 的第 0–1023 位和请求 B 的第 500–1523 位，能用标准 Prefix Caching 直接复用其 KV 物理块吗？</summary>
+            <div class="quiz-answer">
+              <p><strong>不能直接精确复用！</strong>原因有二：（1）因果注意力中，请求 B 的第 500–1523 位 Token 已经交叉注意了前 500 个不同前缀 Token，其隐藏状态与请求 A 完全不同；（2）RoPE 旋转位置编码把绝对位置索引直接编进了 Key 向量中，同一段文本在位置 0 和位置 500 旋转出的 Key 角度截然不同。因此精确 Prefix Caching 要求<strong>从位置 0 起的前缀逐块完全一致</strong>（非前缀复用只能做有损近似重算）。</p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2. PagedAttention 的块大小 $B$ 设得越小（例如 $B=1$）是否越好？工程师如何权衡 $B=16$ 或 $B=32$？</summary>
+            <div class="quiz-answer">
+              <p>不是越小越好。如果 $B=1$，内部碎片确实降为 0，但会付出三大系统代价：（1）Page Table 体积和元数据查表开销暴增 $16\times$；（2）PagedAttention GPU 内核每次从 HBM 离散读取 1 个 Token 的非连续小块，完全破坏了 GPU 内存合并访问（Coalesced Memory Access）和向量化加载效率；（3）Prefix Caching 的哈希/树节点索引管理压力陡增。反之 $B$ 太大（如 $B=256$）会增大尾页浪费并降低短前缀缓存命中粒度，因此 <strong>$B=16$ 或 $32$</strong> 是工业界权衡带宽效率与碎片率的黄金甜点。</p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3. 什么时候“高吞吐”反而意味着线上服务正在崩溃？为什么 Serving 评测必须同时画 Goodput 曲线？</summary>
+            <div class="quiz-answer">
+              <p>当请求到达速率 $\lambda$ 超过系统稳态服务速率时，等待队列无限堆积，GPU 时刻满载在最大 Batch 下运转，此时测得的“总 tok/s 吞吐”甚至会创历史新高；但与此同时每个请求都要在队列里苦等数秒甚至数十秒，TTFT 与 ITL 全面击穿 SLO 契约，大量客户端触发超时重试，导致<strong>真正满足延迟要求的 Goodput 断崖式暴跌</strong>。因此任何 Serving 优化都必须在固定 SLO 约束下比较 Goodput 与 P99 延迟，而非单看无约束吞吐。</p>
+            </div>
+          </details>
+        </section>
+
+        <div class="callout insight">
+          <div class="callout-title">🎓 全书完结：你已经打通现代 LLM 全栈系统图谱</div>
+          <p>
+            从第 1 章的 Tensor <code>stride</code> 指针与浮点位布局出发，历经 Autograd、Transformer 与手写 Mini-GPT、Roofline 与 FlashAttention、3D 分布式并行训练，一直走到第 10–12 章的后训练对齐、量化投机与 PagedAttention 生产级引擎——你现在已经拥有了独立阅读 vLLM / SGLang / Megatron-LM / PyTorch 源码的系统心智地图。接下来，不妨亲手运行 <code>llm-book/code/</code> 下的全部 12 份脚本，甚至试着给第 12 章的迷你引擎加上 Chunked Prefill 和抢占重算（Preemption），开启你的 LLM Systems 实战之旅！
+          </p>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

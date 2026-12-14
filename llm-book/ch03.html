@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 3 章：Linear、MLP、Softmax 与归一化 · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch03.js"></script>
+</head>
+<body data-chapter="ch03">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 3 章 · Linear、MLP、Softmax 与归一化</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part I · Chapter 03</div>
+          <h1>Linear、MLP、Softmax 与归一化</h1>
+          <p class="chapter-lead">
+            有了张量内存布局（第 1 章）和自动微分优化闭环（第 2 章），我们还差最后四块积木就能拼出真正的现代大语言模型：执行 90%+ 算力的 <strong>Linear / SwiGLU</strong>、把打分变成概率的<strong>数值稳定 Softmax + Cross-Entropy</strong>，以及让上百层深网稳定收敛的两根定海神针——<strong>Residual 恒等总线</strong>与 <strong>Pre-RMSNorm</strong>。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 40 分钟</span>
+            <span class="meta-pill">🐍 <code>code/ch03_mlp_building_blocks.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互式可视化实验</span>
+          </div>
+        </header>
+
+        <h2 id="linear-and-swiglu">3.1 Linear 层（GEMM）与现代 LLM 的 SwiGLU 前馈网</h2>
+        <p>
+          神经网络中最基础的组件叫全连接层 / 线性层（<code>nn.Linear(d_in, d_out)</code>）。给定形状为 $(B, T, d_{\text{in}})$ 的输入激活张量 $X$（$B$ 为 Batch Size，$T$ 为序列长度，$d_{\text{in}}$ 为隐藏维度），它做的运算就是一次批量矩阵乘加：
+        </p>
+        $$
+        Y = X W^\top + b, \qquad W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}
+        $$
+        <p>
+          在硬件执行层面，把前两个维度展平为 $M = B \cdot T$，这就是一次标准的 <strong>GEMM</strong>：$(M, d_{\text{in}}) \times (d_{\text{in}}, d_{\text{out}})$，浮点计算量精确等于 $2 M d_{\text{in}} d_{\text{out}}$ FLOPs。在现代 LLM 中，超过 90% 的训练与 Prefill 算力都消耗在各种 <code>Linear</code> 层的 GEMM 上（且 Llama 等现代架构普遍省去了偏置项 <code>bias=False</code>）。
+        </p>
+
+        <h3>为什么必须插入非线性激活？从 ReLU 到 SwiGLU</h3>
+        <p>
+          如果把 32 个 <code>Linear</code> 层直接首尾相连而不加任何非线性函数，由矩阵乘法结合律可知：
+        </p>
+        $$
+        (((X W_1^\top) W_2^\top) \cdots W_{32}^\top) = X W_{\text{eff}}^\top
+        $$
+        <p>
+          堆 32 层和只写 1 层在数学表达能力上<strong>完全等价</strong>，连最简单的二元异或函数 <code>XOR</code> 都拟合不出来！为了给模型引入“空间折叠”与分段非线性表达能力，必须在相邻线性投影之间插入逐元素的<strong>非线性激活函数（Activation Function）</strong>，构成<strong>多层感知机（MLP / FFN）</strong>：
+        </p>
+        <ul>
+          <li><strong>经典 ReLU</strong>：$\text{ReLU}(x) = \max(0, x)$，极其简单（在硬件上等价于按位清零负数），但负半区导数恒为 $0$，容易出现“死亡神经元”。</li>
+          <li><strong>现代 SiLU / Swish</strong>：$\text{SiLU}(x) = x \cdot \sigma(x) = \frac{x}{1 + e^{-x}}$，处处光滑可导，允许小幅负信号穿透。</li>
+          <li><strong>LLM 标配 SwiGLU FFN（Llama / Qwen / DeepSeek）</strong>：摒弃传统两矩阵结构 <code>W2(act(W1(x)))</code>，引入门控双分支——一路用 <code>SiLU</code> 算出动态开关（Gate），逐元素乘到另一路线性投影（Up）上，最后由 <code>W_down</code> 压缩回 $d_{\text{model}}$：</li>
+        </ul>
+        $$
+        \text{SwiGLU}(x) = \Big(\text{SiLU}(x W_{\text{gate}}) \odot (x W_{\text{up}})\Big) W_{\text{down}}
+        $$
+
+        <div class="callout systems">
+          <div class="callout-title">🛠 硬件对齐秘诀：为什么 SwiGLU 的隐藏宽度是 $\frac{8}{3} d$ 且要对齐到 64/256 的倍数？</div>
+          <p>
+            经典两矩阵 MLP 通常把中间维度放大 4 倍（$d_{\text{ff}} = 4d$），总参数量是 $2 \times d \times 4d = 8d^2$。SwiGLU 多了第 3 个矩阵，如果还用 $4d$ 参数量会暴涨 50% 到 $12d^2$。为了保持总参数量和 GEMM FLOPs 不变，Llama 把隐藏维度缩为 $d_{\text{hidden}} = \frac{2}{3} \times 4d = \frac{8}{3}d$（$3 \times d \times \frac{8}{3}d = 8d^2$），再向上取整到 <strong>64 / 128 / 256 的整数倍</strong>——因为 GPU Tensor Core 的矩阵分块指令（MMA Tile）偏爱 16/64/256 对齐的矩阵维度，不对齐的奇葩宽度会导致严重的 Tile 填充浪费与带宽跌落！
+          </p>
+        </div>
+
+        <h2 id="softmax-cross-entropy">3.2 Softmax、Cross-Entropy 与 Log-Sum-Exp 稳态</h2>
+        <p>
+          大语言模型在每个时间步的最终任务，本质上是一个<strong>超大词表的多分类问题</strong>：给定上文，预测下一个 Token 是词表（大小 $V \approx 32{,}000 \sim 152{,}000$）中的哪一个。网络最后一层 <code>Linear(d_model, V)</code> 输出一个无界的实数打分向量 $z \in \mathbb{R}^V$，称为 <strong>Logits</strong>。
+        </p>
+        <p>
+          我们需要把任意实数向量 $z$ 映射成合法的概率分布（每项非负且总和为 1），这就是带温度系数 $\tau \gt 0$ 的 <strong>Softmax</strong>：
+        </p>
+        $$
+        p_i = \text{Softmax}\!\left(\frac{z}{\tau}\right)_i = \frac{\exp(z_i / \tau)}{\sum_{j=1}^V \exp(z_j / \tau)}
+        $$
+        <p>
+          温度 $\tau$ 控制分布的“尖锐度”：$\tau \to 0$ 时最大值赢得几乎 100% 概率（趋近确定性 <code>argmax</code>）；$\tau \gt 1$ 时拉平差异，增加采样多样性（第 4 章 Decoding 详述）。训练时通常取 $\tau = 1$，并采用<strong>交叉熵损失（Cross-Entropy Loss）</strong>衡量预测分布与真实下一个 Token $y$ 的差距：
+        </p>
+        $$
+        \mathcal{L}(z, y) = -\log p_y, \qquad \text{Perplexity (PPL)} = e^{\mathcal{L}} = \frac{1}{p_y}
+        $$
+        <p>
+          从信息论视角看，$\mathcal{L} = -\log p_y$ 就是用模型分布给真实词编码所需的<strong>自信息量（Surprisal）</strong>：预测得越笃定（$p_y \to 1$），损失越趋近 $0$；如果模型给正确答案只分配了 $p_y = 0.01$，损失高达 $-\ln(0.01) \approx 4.61$。而 <strong>Perplexity（困惑度）</strong> $e^{\mathcal{L}}$ 则是它的直觉化翻译：$\text{PPL} = 10$ 等价于模型在每个位置上都像“在 10 个等概率候选词里盲猜”一样困惑。更令人愉悦的是，Softmax 与 Cross-Entropy 合并求导后会发生神奇的化简：
+        </p>
+        $$
+        \frac{\partial \mathcal{L}}{\partial z_i} = p_i - \mathbb{1}_{i = y}
+        $$
+        <p>
+          对真实目标 $y$，梯度为 $-(1 - p_y) \lt 0$（负梯度更新把它推高）；对所有错误候选词 $i \neq y$，梯度为 $+p_i \gt 0$（负梯度更新把它们按当前误判概率成比例地压低）。
+        </p>
+
+        <h3>致命数值坑：朴素 <code>exp(z)</code> 溢出与 Log-Sum-Exp 技巧</h3>
+        <p>
+          回到第 1 章的浮点知识：FP32 的上限约 $3.4 \times 10^{38}$，这意味着只要某个 logit 超过 $\ln(3.4 \times 10^{38}) \approx \mathbf{88.7}$，朴素调用 <code>torch.exp(z)</code> 就会立刻变成 <code>inf</code>，继而 <code>inf / inf = NaN</code>（在 FP16 下甚至超过 <code>11.1</code> 就炸了！）。
+        </p>
+        <p>
+          解决方案极其优雅：分子分母同乘 $e^{-m}$（其中 $m = \max_j z_j$），Softmax 数学值严格不变，但所有指数输入 $z_j - m \le 0$，彻底根绝上溢；同时直接在线性域计算 <code>log_softmax</code>，避免先 <code>exp</code> 下溢成 0 再取 <code>log(0) = -inf</code>：
+        </p>
+        $$
+        \log \text{Softmax}(z)_i = (z_i - m) - \log \sum_{j=1}^V \exp(z_j - m), \qquad m = \max_j z_j
+        $$
+
+        <div class="callout insight">
+          <div class="callout-title">💡 伏笔：这条公式也是 FlashAttention 的心脏</div>
+          <p>
+            记住这里的 <code>max-shift</code> 技巧——第 7 章讲解 <strong>FlashAttention</strong> 时，为了不把巨大的 $(T \times T)$ 注意力矩阵写回慢速 HBM，我们需要在片上 SRAM 里一块一块流式更新 $m$ 和分母求和，用到的正是这里的 <strong>Online Log-Sum-Exp</strong> 递推恒等式！
+          </p>
+        </div>
+
+        <!-- Viz 3A -->
+        <div class="viz-card" id="viz-softmax">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 3A</span>
+              <h3 class="viz-title">Softmax Temperature &amp; Cross-Entropy Explorer（温度、交叉熵与数值稳定实验）</h3>
+            </div>
+            <p class="viz-subtitle">拖动 5 个候选下一个 Token 的 Logit 滑块与温度 $\tau$，点击柱子切换真实目标 Token $y$，观察概率、交叉熵、困惑度与梯度 $\partial L / \partial z$ 的实时联动。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label>Temperature τ</label>
+              <input type="range" min="0.20" max="3.00" step="0.05" value="1.00" data-sm="temp">
+              <span class="viz-val" data-sm-val="temp">1.00</span>
+            </div>
+            <div class="viz-control">
+              <label>真实目标 y</label>
+              <div class="viz-btn-group">
+                <button class="viz-btn" type="button" data-sm-target="0">"the"</button>
+                <button class="viz-btn active" type="button" data-sm-target="1">"cat"</button>
+                <button class="viz-btn" type="button" data-sm-target="2">"sat"</button>
+                <button class="viz-btn" type="button" data-sm-target="3">"matrix"</button>
+                <button class="viz-btn" type="button" data-sm-target="4">"kernel"</button>
+              </div>
+            </div>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;cursor:pointer;color:var(--ink);">
+              <input type="checkbox" data-sm="shift1000"> +1000 溢出测试
+            </label>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-left:auto;">
+              <button class="viz-btn" type="button" data-sm-preset="default">默认</button>
+              <button class="viz-btn" type="button" data-sm-preset="sharp">低温 τ=0.3</button>
+              <button class="viz-btn" type="button" data-sm-preset="flat">高温 τ=2.5</button>
+              <button class="viz-btn" type="button" data-sm-preset="overflow">+1000 稳定演示</button>
+            </div>
+          </div>
+          <div class="viz-controls" style="gap:10px;padding-top:9px;padding-bottom:9px;background:var(--bg-subtle);">
+            <div class="viz-control"><label>"the"</label><input type="range" min="-4" max="8" step="0.1" value="2.4" data-sm-logit="0" style="width:74px"><span class="viz-val" data-sm-logit-val="0">2.4</span></div>
+            <div class="viz-control"><label>"cat"</label><input type="range" min="-4" max="8" step="0.1" value="3.6" data-sm-logit="1" style="width:74px"><span class="viz-val" data-sm-logit-val="1">3.6</span></div>
+            <div class="viz-control"><label>"sat"</label><input type="range" min="-4" max="8" step="0.1" value="1.2" data-sm-logit="2" style="width:74px"><span class="viz-val" data-sm-logit-val="2">1.2</span></div>
+            <div class="viz-control"><label>"matrix"</label><input type="range" min="-4" max="8" step="0.1" value="0.5" data-sm-logit="3" style="width:74px"><span class="viz-val" data-sm-logit-val="3">0.5</span></div>
+            <div class="viz-control"><label>"kernel"</label><input type="range" min="-4" max="8" step="0.1" value="-0.4" data-sm-logit="4" style="width:74px"><span class="viz-val" data-sm-logit-val="4">-0.4</span></div>
+          </div>
+          <div class="viz-stage">
+            <canvas></canvas>
+            <div style="margin-top:8px;font-size:13px;color:var(--ink-secondary);line-height:1.6;" data-m="detail"></div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">Cross-Entropy Loss</div>
+              <div class="viz-metric-value coral" data-m="loss">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Perplexity (e^loss)</div>
+              <div class="viz-metric-value accent" data-m="ppl">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">香农熵 H(p)</div>
+              <div class="viz-metric-value" data-m="ent">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Max-Shift 稳定量</div>
+              <div class="viz-metric-value teal" data-m="shift">m = 3.6</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch03_mlp_building_blocks.py · Part 1：朴素 vs 数值稳定 Softmax &amp; Cross-Entropy</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">def naive_softmax(logits: torch.Tensor) -&gt; torch.Tensor:
+    exps = torch.exp(logits)
+    return exps / exps.sum(dim=-1, keepdim=True)
+
+def stable_log_softmax(logits: torch.Tensor) -&gt; torch.Tensor:
+    # 减去每行最大值，指数输入恒 &lt;= 0，杜绝上溢 Inf
+    m = logits.max(dim=-1, keepdim=True).values
+    shifted = logits - m
+    log_sum_exp = torch.log(torch.exp(shifted).sum(dim=-1, keepdim=True))
+    return shifted - log_sum_exp
+
+def stable_cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -&gt; torch.Tensor:
+    log_probs = stable_log_softmax(logits)
+    nll = -log_probs[torch.arange(logits.size(0), device=logits.device), targets]
+    return nll.mean()</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 1. 朴素 vs Log-Sum-Exp 稳定 Softmax 与 Cross-Entropy ===
+输入超大 logits = [1000.0, 1001.0, 999.0]
+  naive_softmax  -&gt; [nan, nan, nan]  (exp(1000)=inf -&gt; inf/inf=NaN!)
+  stable_softmax -&gt; [0.244728, 0.665241, 0.090031]  (数值完全健康)
+
+8 样本 × 50 词表 Cross-Entropy 对拍 (logits 偏移 +200):
+  手写 stable_cross_entropy = 7.693144
+  PyTorch F.cross_entropy   = 7.693144
+  绝对误差 = 4.77e-07 | Perplexity (e^loss) = 2193.26</pre>
+          </div>
+        </div>
+
+        <h2 id="residual-and-rmsnorm">3.3 深层网络的梯度灾难：Residual 总线与 Pre-RMSNorm</h2>
+        <p>
+          现代 LLM 动辄堆叠 32 到 128 层（例如 Llama-3-8B 有 32 层，Llama-3-70B 有 80 层）。如果你天真地把 32 个普通 MLP 层串起来直接训练，等待你的不是“模型变聪明”，而是 <strong>Loss 纹丝不动或瞬间 NaN 爆炸</strong>。
+        </p>
+        <p>
+          背后的数学原因极其朴素：回顾第 2 章的链式法则，从第 $L$ 层损失反向传播回第 $1$ 层，梯度要连续左乘 $L - 1$ 个雅可比矩阵（每层权重与激活斜率的乘积）：
+        </p>
+        $$
+        \frac{\partial \mathcal{L}}{\partial h_1} = \frac{\partial \mathcal{L}}{\partial h_L} \prod_{k=2}^{L} \frac{\partial h_k}{\partial h_{k-1}}
+        $$
+        <p>
+          这就像复利计算 $r^{L}$：假设单层反向传播的平均缩放倍数 $r$ 仅仅偏离 $1.0$ 一点点——哪怕是 $r = 0.7$，经过 32 层连乘也会缩水成 $0.7^{32} \approx 1.1 \times 10^{-5}$（<strong>梯度消失 Vanishing Gradients</strong>，底层权重根本收不到有效更新信号）；反过来如果 $r = 1.4$，连乘 32 层就会膨胀成 $1.4^{32} \approx 4.7 \times 10^{4}$（<strong>梯度爆炸 Exploding Gradients</strong>，一步更新就把参数炸飞到 <code>NaN</code>）。即使在初始化时精妙地使用 Xavier / He 初始化（按 $\sigma \propto 1/\sqrt{d_{\text{in}}}$ 匹配方差），也只能保证第 0 步的平衡，训练几步后照样失控。
+        </p>
+
+        <h3>破局方案 1：Residual Connection（残差恒等总线）</h3>
+        <p>
+          ResNet 与 Transformer 之所以能轻松堆到上百层，靠的是把“直接变换”改成“增量微调”——让每一层在主干信号之上叠加一个残差增量：
+        </p>
+        $$
+        h_{l+1} = h_l + F_l(h_l)
+        \quad \Longrightarrow \quad
+        \frac{\partial \mathcal{L}}{\partial h_l} = \frac{\partial \mathcal{L}}{\partial h_{l+1}} \left(I + \frac{\partial F_l}{\partial h_l}\right)
+        $$
+        <p>
+          把这公式翻译成硬件电路的语言：<strong>Residual Connection 是一条贯穿全网的零阻抗旁路总线（Bypass Bus / Gradient Highway）</strong>！括号里的单位矩阵 $I$ 保证了无论子模块 $\frac{\partial F_l}{\partial h_l}$ 多么微弱或崎岖，顶层的梯度永远能沿着“加法总线”无衰减地直达第 1 层！
+        </p>
+
+        <h3>破局方案 2：Pre-RMSNorm（前向幅值稳压器）</h3>
+        <p>
+          残差总线虽然保住了梯度下限，但每经过一层 $h_l + F_l(h_l)$，前向激活的方差仍可能逐层累加膨胀。我们需要在送入每个子模块 $F_l$ 之前插入一道<strong>稳压器（Normalization）</strong>，把每个 Token 的 $d$ 维向量重新拉回均方根为 $1$ 的标准尺度。
+        </p>
+        <p>
+          早期 Transformer 使用 <strong>LayerNorm</strong>（减均值再除标准差，需扫描两遍向量并带偏置 $\beta$）。而现代 LLM（Llama / Gemma / Qwen / DeepSeek）几乎全部升级为更精简高效的 <strong>RMSNorm（Root Mean Square Layer Normalization）</strong>，直接省去中心化减均值步骤：
+        </p>
+        $$
+        \text{RMSNorm}(x) = \frac{x}{\sqrt{\dfrac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \gamma
+        $$
+        <p>
+          这里 $\gamma \in \mathbb{R}^d$ 是唯一的可学习缩放向量（初始化为全 1）。在 GPU Kernel 实现里，省掉一次均值规约与中心化可以让算子融合后延迟降低约 <strong>15%–20%</strong>，且在大规模预训练中效果与 LayerNorm 持平。
+        </p>
+        <p>
+          最后注意摆放位置：把 RMSNorm 放在子模块输入端而非残差加法之后——即 <strong>Pre-RMSNorm</strong>：$h_{l+1} = h_l + F_l(\text{RMSNorm}(h_l))$。这样整个主干残差总线从头到尾都是一条纯净的加法通道，中间没有任何非线性缩放节点阻挡梯度回流！
+        </p>
+
+        <!-- Viz 3B -->
+        <div class="viz-card" id="viz-gradflow">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 3B</span>
+              <h3 class="viz-title">Deep Network Gradient Flow Simulator（深层反向梯度流实时模拟）</h3>
+            </div>
+            <p class="viz-subtitle">浏览器实时运行真实随机权重矩阵的前反向传播（最高 64 层）：拖动深度 $L$ 与权重标准差 $\sigma$，在对数坐标系下直观对比 Plain MLP 的指数崩塌与 Residual + Pre-RMSNorm 的恒稳高速公路。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-control">
+              <label>网络深度 L</label>
+              <input type="range" min="4" max="64" step="2" value="32" data-gf="depth">
+              <span class="viz-val" data-gf-val="depth">32 层</span>
+            </div>
+            <div class="viz-control">
+              <label>权重尺度 σ</label>
+              <input type="range" min="0.060" max="0.220" step="0.005" value="0.080" data-gf="sigma">
+              <span class="viz-val" data-gf-val="sigma">0.080</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-left:auto;">
+              <button class="viz-btn" type="button" data-gf-preset="vanish">梯度消失 (L=32, σ=0.08)</button>
+              <button class="viz-btn" type="button" data-gf-preset="explode">梯度爆炸 (L=32, σ=0.18)</button>
+              <button class="viz-btn" type="button" data-gf-preset="deep64">64 层极限挑战</button>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <canvas></canvas>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">网络深度 L</div>
+              <div class="viz-metric-value accent" data-m="depth">32 层</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">权重初始化 σ</div>
+              <div class="viz-metric-value" data-m="sigma">0.080</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Plain MLP (L1 / L_top)</div>
+              <div class="viz-metric-value coral" data-m="plain">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Residual+RMSNorm (L1 / L_top)</div>
+              <div class="viz-metric-value teal" data-m="res">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="code-verification">3.4 原生 PyTorch 实操：手写 RMSNorm、SwiGLU 与 32 层梯度实测</h2>
+        <p>
+          下面用原生 PyTorch 实现 <code>RMSNorm</code>（与官方 <code>nn.RMSNorm</code> 零误差对齐）和 <code>SwiGLUFFN</code>，并在深度 $L = 32$ 的真实网络上对比三组反向梯度范数 $\|\partial L / \partial h_l\|_2$：
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch03_mlp_building_blocks.py · Part 2：RMSNorm 与 SwiGLU FFN 实现</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * rms * self.weight
+
+class SwiGLUFFN(nn.Module):
+    """Llama / Qwen / DeepSeek 标配前馈网络: (SiLU(x W_gate) * (x W_up)) W_down"""
+    def __init__(self, d_model: int, d_hidden: int):
+        super().__init__()
+        self.w_gate = nn.Linear(d_model, d_hidden, bias=False)
+        self.w_up = nn.Linear(d_model, d_hidden, bias=False)
+        self.w_down = nn.Linear(d_hidden, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 2. 手写 RMSNorm 与 SwiGLU FFN 验证 ===
+RMSNorm vs nn.RMSNorm 最大误差 = 0.00e+00
+  归一化前平均 RMS = 3.705 -&gt; 归一化后 = 1.0000
+SwiGLU(D=256, d_hidden=704): 输入 (2, 16, 256) -&gt; 输出 (2, 16, 256)
+  SwiGLU 参数量 = 540,672 | 传统 4D MLP 参数量 = 524,288 (比值 1.03x)</pre>
+          </div>
+        </div>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch03_mlp_building_blocks.py · Part 3：L=32 深层梯度范数实测对比</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python"># 在顶层注入单位范数的上游梯度信号，纯净观测反向传播跨 32 层的衰减/放大倍数
+for l in range(depth):
+    if mode == "plain":
+        h = F.silu(layers[l](h))
+    elif mode == "pre_rmsnorm_res":
+        # Pre-RMSNorm + Residual 恒等总线
+        h = h + (1.0 / math.sqrt(depth)) * F.silu(layers[l](norms[l](h)))
+    h.retain_grad()
+    acts.append(h)
+
+upstream = torch.randn_like(h)
+upstream = upstream / upstream.norm()
+(h * upstream).sum().backward()</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">Verified Real Output · PyTorch 2.15.0</span>
+            <pre>=== 3. 深度 L=32 反向梯度范数 ||dL/dh_l|| 对比 (Plain MLP vs Residual + Pre-RMSNorm) ===
+  架构 / 初始化                   |    Layer 1 |    Layer 8 |   Layer 16 |   Layer 24 |   Layer 32 |   L1/L32 比值
+  ------------------------------------------------------------------------------------------------------
+  Plain MLP (std=0.08)       |   4.11e-11 |   7.82e-09 |   3.75e-06 |   2.11e-03 |   1.00e+00 |    4.11e-11
+  Plain MLP (std=0.18)       |   1.13e+05 |   8.66e+03 |   4.25e+02 |   1.99e+01 |   1.00e+00 |    1.13e+05
+  Residual + Pre-RMSNorm     |   1.16e+00 |   1.10e+00 |   1.06e+00 |   1.03e+00 |   1.00e+00 |    1.16e+00</pre>
+          </div>
+        </div>
+
+        <p>
+          盯住表格最后一列 <strong><code>L1/L32 比值</code></strong>：同样 32 层网络，Plain MLP 在 <code>std=0.08</code> 时梯度衰减了 <strong>11 个数量级</strong>（$4.11 \times 10^{-11}$，FP16 里早归零了），在 <code>std=0.18</code> 时又狂飙了 <strong>5 个数量级</strong>（$1.13 \times 10^{5}$）；而换上 <strong>Residual + Pre-RMSNorm</strong> 后，从第 32 层传回第 1 层仅微幅波动到 <strong><code>1.16×</code></strong>。至此，Part I 的全部地基已经打牢——下一章起，我们正式踏入 Part II，把文本切分成 Token，亲手组装 Attention 与完整的 Mini-GPT！
+        </p>
+
+        <h2 id="quiz">3.5 本章自测</h2>
+        <div class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1：假设一个语言模型在词表大小 $V = 50{,}000$ 上刚刚随机初始化完毕，对下一个 Token 给出几乎完全均匀的预测概率。此时它的 Cross-Entropy Loss 和 Perplexity 分别大约是多少？如果你训练到第 10 步发现 Loss 是 <code>18.0</code>，这说明什么？</summary>
+            <div class="quiz-answer">
+              <p>
+                均匀分布下每个词概率 $p_y = 1 / 50{,}000$，因此初始 Cross-Entropy Loss 为 $\mathcal{L} = -\ln(1/50000) = \ln(50000) \approx \mathbf{10.82}$，对应的 Perplexity 恰好等于词表大小 $\mathbf{50{,}000}$。
+              </p>
+              <p>
+                这是一个极实用的<strong>上线健康度检查（Sanity Check）</strong>：如果你刚开训就看到 Loss 是 <code>18.0</code>（远高于 $\ln V \approx 10.82$），说明模型正在以极高置信度给出完全错误的预测——几乎一定是权重初始化方差过大导致 logits 极端尖锐，或者 Target Label 索引错位了！
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q2：在反向传播中，PyTorch 官方文档强烈建议把原始 <code>logits</code> 直接传给 <code>F.cross_entropy(logits, targets)</code>，而不是先自己算 <code>p = F.softmax(logits, dim=-1)</code> 再算 <code>-torch.log(p[target])</code>。请从数值计算和显存开销两个角度解释原因。</summary>
+            <div class="quiz-answer">
+              <p>
+                <strong>数值角度</strong>：分开算 <code>softmax</code> 再取 <code>log</code> 会丢失 Log-Sum-Exp 的代数合并优势——当某类别真实概率小到 $10^{-50}$ 时，<code>exp</code> 先下溢成精确的 <code>0.0</code>，紧接着 <code>log(0.0)</code> 产生 <code>-inf</code> 和 <code>NaN</code> 梯度；而融合的 <code>F.cross_entropy</code> 直接在 Log 域计算 $(z_y - m) - \log\sum e^{z_j - m}$，完全绕开下溢。
+              </p>
+              <p>
+                <strong>系统/显存角度</strong>：对于词表 $V = 128\text{K}$、Batch×SeqLen $= 8192$ 的 LLM，光是把中间概率矩阵 <code>p</code> 落地到 HBM 就占 $8192 \times 128\text{K} \times 4\text{ B} = \mathbf{4\text{ GB}}$，而且来回读写两次 HBM；融合 Kernel（以及工业界的 Chunked Cross-Entropy）可以在片上寄存器里流式完成规约，大幅减少显存峰值与带宽开销。
+              </p>
+            </div>
+          </details>
+
+          <details class="quiz-item">
+            <summary>Q3：为什么现代 LLM（如 Llama / DeepSeek）统一采用 <strong>Pre-RMSNorm</strong>（$h_{l+1} = h_l + F_l(\text{RMSNorm}(h_l))$）而不是早期原始 Transformer 论文里的 <strong>Post-LayerNorm</strong>（$h_{l+1} = \text{LayerNorm}(h_l + F_l(h_l))$）？</summary>
+            <div class="quiz-answer">
+              <p>
+                在 Post-Norm 结构中，每经过一层，残差主干信号 $h_l + F_l(h_l)$ 都必须被归一化层强行除以标准差再乘 $\gamma$，这相当于在主干恒等总线上串联了 $L$ 个非线性缩放门——反向传播时梯度不再有纯粹的“$I + \dots$”直通通道，深层网络在没有极精细 Warmup 调参时极易训练发散。而 Pre-RMSNorm 把归一化移入支路内部，保留了一条端到端纯净的加法残差总线，且省去减均值计算更快，使 80–128 层大模型开箱即可稳定训练。
+              </p>
+            </div>
+          </details>
+        </div>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

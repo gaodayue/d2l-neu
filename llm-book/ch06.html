@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 6 章 · 现代 Transformer 与手写 Mini-GPT · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch06.js"></script>
+</head>
+<body data-chapter="ch06">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 6 章 · 现代 Transformer 与手写 Mini-GPT</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part II · Transformer 与 LLM 核心 · Chapter 06</div>
+          <h1>现代 Transformer 与手写 Mini-GPT</h1>
+          <p class="chapter-lead">
+            现在，你手里已经集齐了构建当代大语言模型的全部零件：Tensor 与 AdamW（Part I）、Byte-Level BPE 与 Embedding（第 4 章）、Multi-Head Causal Attention 与 RoPE（第 5 章）。
+            本章是 Part II 的压轴总装课：我们将把这些部件焊进一条<strong>Pre-RMSNorm 残差总线</strong>，算出每一字节参数与每一次 FLOP 的精确账本，揭开 <strong>MoE 稀疏路由</strong>的底层工程权衡，并用 <strong>145 行零依赖原生 PyTorch</strong> 从零训练出一个 3 秒收敛、能自动补全 C 系统代码的现代 <strong>Mini-GPT</strong>！
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 60 分钟</span>
+            <span class="meta-pill">🔗 前置：第 3–5 章全部组件</span>
+            <span class="meta-pill">🐍 随书代码 <code>code/ch06_mini_gpt.py</code></span>
+            <span class="meta-pill">⚡ 1 个全架构实时剖析器</span>
+          </div>
+        </header>
+
+        <h2 id="residual-bus">6.1 残差总线与现代 Decoder-Only 配方</h2>
+        <p>
+          理解一座几十层深的现代 Transformer（如 Llama-3 70B 的 80 层堆栈），最清晰的系统心智模型不是「串行管道」，而是一条宽度为 $D$ 的共享<strong>残差总线（Residual Stream）</strong> $\mathbf{X} \in \mathbb{R}^{B \times T \times D}$。
+          从底层 Embedding 写入初始向量开始，每一个 Decoder Block 都像挂在总线上的两块协处理器，遵循严格的「读总线 → 归一化 → 计算增量 → 写回总线」协议：
+        </p>
+        $$\begin{aligned}
+          \mathbf{H} &amp;= \mathbf{X} + \mathrm{CausalAttn}\!\bigl(\mathrm{RMSNorm}_1(\mathbf{X})\bigr), &amp;&amp; \text{(Token Mixing：跨位置通信)} \\
+          \mathbf{Y} &amp;= \mathbf{H} + \mathrm{SwiGLU}\!\bigl(\mathrm{RMSNorm}_2(\mathbf{H})\bigr). &amp;&amp; \text{(Channel Mixing：逐位置特征加工)}
+        \end{aligned}$$
+        <p>
+          仔细品味这两步的分工：<strong>Attention 是整座网络里唯一让不同位置 $t$ 彼此交换信息的地方</strong>；而 <strong>FFN（SwiGLU）完全不看其他位置</strong>，只对每个 Token 自身的 $D$ 维向量做高维非线性变换，充当模型记忆事实知识与编程模式的主仓库（占整座 Dense 网络约 $2/3$ 的参数）。
+        </p>
+
+        <h3>相比 2017 原版 Transformer 与 GPT-2，现代配方升级了什么？</h3>
+        <ol>
+          <li><strong>Pre-RMSNorm 取代 Post-LayerNorm</strong>：
+            2017 原版把归一化放在残差加法<em>之后</em>（$\mathrm{Norm}(\mathbf{X} + \mathrm{Attn}(\mathbf{X}))$），导致总线被逐层强行缩放：初始化时近似均匀的注意力把所有 Token 拉向共同均值，经数十层连乘后引发严重的 <strong>Token Collapse</strong>，深层 $\mathbf{W}_q$ 的梯度暴跌 6 个数量级（至 $10^{-9}$），训练极度脆弱。
+            把归一化挪到子层输入分支上（<strong>Pre-Norm</strong>），展开 $L$ 层得到直接累加 $\mathbf{X}^{(L)} = \mathbf{X}^{(0)} + \sum_{\ell=1}^{2L} \mathbf{U}^{(\ell)}$，反向梯度经由恒等项 $\mathbf{I}$ 无衰减直通底层。同时用 <strong>RMSNorm</strong>（去掉均值中心化与加性 bias）省去一次归约读写，带宽开销更低。近年来 Qwen3、Gemma 3 与 OLMo 2 还进一步在 Attention 内部加入了 <strong>QK-Norm</strong>（对 $Q, K$ 每头施加 RMSNorm），防止训练中权重增大引发 Softmax 饱和崩溃。
+          </li>
+          <li><strong>SwiGLU 门控网络取代 GELU MLP</strong>：
+            经典 FFN 用两块矩阵（$D \to 4D \to D$，共 $8D^2$ 参数）；现代 <strong>SwiGLU</strong> 改用三块无 bias 矩阵（门控 $\mathbf{W}_{\text{gate}}$、升维 $\mathbf{W}_{\text{up}}$、降维 $\mathbf{W}_{\text{down}}$）：
+            $$\mathrm{SwiGLU}(\mathbf{x}) = \bigl(\mathrm{SiLU}(\mathbf{x}\mathbf{W}_{\text{gate}}) \odot (\mathbf{x}\mathbf{W}_{\text{up}})\bigr)\mathbf{W}_{\text{down}}, \qquad \mathrm{SiLU}(z) = z \cdot \sigma(z).$$
+            把中间宽度设为 $d_{\text{ff}} \approx \frac{8}{3}D$（并向上取整到 64/128/256 的倍数以对齐 GPU Tensor Core Tile），总参数量 $3 D d_{\text{ff}} \approx 8D^2$ 与经典 MLP 完全持平，但门控乘法显著增强了表达力，在同等算力下持续降低困惑度。
+          </li>
+          <li><strong>RoPE 取代固定绝对位置表 + 残差分支初始化缩放</strong>：
+            彻底移除有上限长度限制的 <code>pos_emb</code> 表。同时，由于 Pre-Norm 残差总线累加了 $2L$ 个子层输出，若不加控制，总线方差会随深度按 $O(L)$ 膨胀。GPT-2 引入的工程秘诀沿用至今：把每个块里写回总线的两块输出矩阵（<code>w_o</code> 与 <code>w_down</code>）的初始化标准差缩小为 $0.02 / \sqrt{2L}$，使整网输出方差保持 $O(1)$ 恒定。
+          </li>
+          <li><strong>Weight Tying（权重绑定）的取舍</strong>：
+            小/中模型（如 GPT-2、Qwen3-0.6B、本章 Mini-GPT）常让顶层 LM Head 共享底层 <code>tok_emb.weight</code> 的转置，直接省去 $V \times D$ 参数；而大词表大模型（如 Llama-3 8B/70B 的 128K 词表）通常解绑二者以换取更高的输出拟合自由度。
+          </li>
+        </ol>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>代表开源模型</th>
+                <th>Attention 与 KV 压缩</th>
+                <th>归一化</th>
+                <th>位置编码</th>
+                <th>FFN 形态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Llama-3 (8B / 70B)</strong></td>
+                <td>GQA $32{:}8$ / $64{:}8$</td>
+                <td>Pre-RMSNorm</td>
+                <td>RoPE (base $5\times 10^5$)</td>
+                <td>Dense SwiGLU</td>
+              </tr>
+              <tr>
+                <td><strong>Qwen3 (Dense / MoE)</strong></td>
+                <td>GQA $64{:}8$ / $64{:}4$</td>
+                <td>Pre-RMSNorm + QK-Norm</td>
+                <td>RoPE (base $10^6$) + YaRN</td>
+                <td>SwiGLU / 128 专家 Top-8</td>
+              </tr>
+              <tr>
+                <td><strong>DeepSeek-V3 (671B)</strong></td>
+                <td>MLA（KV 压入 512 维潜向量）</td>
+                <td>Pre-RMSNorm</td>
+                <td>Decoupled RoPE</td>
+                <td>MoE（256 路由 + 1 共享，Top-8）</td>
+              </tr>
+              <tr>
+                <td><strong>Gemma 3</strong></td>
+                <td>GQA + 局部/全局混合 $5{:}1$</td>
+                <td>Pre &amp; Post RMSNorm + QK-Norm</td>
+                <td>双基频 RoPE ($10^4$ / $10^6$)</td>
+                <td>Dense GeGLU</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="params-flops-ledger">6.2 参数与 FLOPs 精确账本：$12LD^2$ 与 $6ND$ 的由来</h2>
+        <p>
+          系统工程师最怕「黑盒估数」。拿到任意开源模型的 <code>config.json</code>（只有 $V, L, D, H, H_{\text{kv}}, d_{\text{ff}}$ 六个数字），你应该能在 30 秒内心算出它的<strong>参数量、单次前向 FLOPs、训练总算力以及 KV Cache 显存</strong>：
+        </p>
+        <ul>
+          <li><strong>单层参数量（标准 MHA + SwiGLU）</strong>：
+            Attention 含 $\mathbf{W}_q, \mathbf{W}_k, \mathbf{W}_v, \mathbf{W}_o$ 共 $4D^2$（若启用 GQA 则降为 $2D^2 + 2 D D_{\text{kv}}$）；
+            SwiGLU 含 $\mathbf{W}_{\text{gate}}, \mathbf{W}_{\text{up}}, \mathbf{W}_{\text{down}}$ 共 $3 D d_{\text{ff}} \approx 8D^2$。
+            两项相加正好是 <strong>$12 D^2$</strong>，因此 $L$ 层主体非词表参数量近似为：
+            $$N_{\text{non-emb}} \approx 12 L D^2.$$
+          </li>
+          <li><strong>单次前向 FLOPs（序列形状 $B \times T$）</strong>：
+            矩阵乘法 $(M, K) \times (K, N)$ 需要 $MKN$ 次乘加，按 1 次乘加 = 2 FLOPs 计数，每个活跃参数在单个 Token 上贡献 <strong>$2$ FLOPs</strong>。
+            加上所有层 Attention 核心（$\mathbf{Q}\mathbf{K}^\top$ 与 $\mathbf{P}\mathbf{V}$）的二次方开销 $4 L B T^2 D$，单次前向总计算量为：
+            $$F_{\text{fwd}}(B, T) \approx 2 B T N_{\text{active}} + 4 L B T^2 D.$$
+          </li>
+          <li><strong>训练总算力经验律 $C \approx 6 N D_{\text{tok}}$</strong>：
+            反向传播需要同时算「对输入的梯度」与「对权重的梯度」，计算量约为前向的 $2\times$；因此一次前向+反向合计约 $1 + 2 = 3\times$ 前向，即每训练 1 个 Token 消耗约 <strong>$6 N_{\text{active}}$ FLOPs</strong>（在短中等上下文下忽略二次项，这正是第 8 章 Chinchilla Scaling Law 的算力公式源头！）。
+          </li>
+        </ul>
+
+        <!-- Viz 6A: Interactive Transformer Block Dataflow, Shape & FLOPs Inspector -->
+        <div class="viz-card" id="viz-transformer">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 6A</span>
+              <h3 class="viz-title">Transformer 数据流、Tensor Shape 与 FLOPs/参数实时剖析器</h3>
+            </div>
+            <p class="viz-subtitle">切换真实大模型预设或拖动超参滑块，点击数据流图中的任意模块查看精确输入/输出 Shape、参数公式与 FLOPs 拆解；把 <code>Seq Len T</code> 拉高到 16384，观察珊瑚红 $O(T^2)$ 算力条的爆发！</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn" type="button" data-tf-preset="minigpt">Mini-GPT 1M</button>
+              <button class="viz-btn active" type="button" data-tf-preset="llama8b">Llama-3 8B</button>
+              <button class="viz-btn" type="button" data-tf-preset="llama70b">Llama-3 70B</button>
+              <button class="viz-btn" type="button" data-tf-preset="deepseek">DeepSeek-style MoE</button>
+            </div>
+            <div class="viz-control">
+              <label for="tf-L">Layers $L$</label>
+              <input id="tf-L" type="range" min="2" max="96" step="1" value="32">
+              <span class="viz-val" id="tf-L-val">32</span>
+            </div>
+            <div class="viz-control">
+              <label for="tf-D">Hidden $D$</label>
+              <input id="tf-D" type="range" min="0" max="8" step="1" value="6">
+              <span class="viz-val" id="tf-D-val">4096</span>
+            </div>
+            <div class="viz-control">
+              <label for="tf-T">Seq Len $T$</label>
+              <input id="tf-T" type="range" min="0" max="7" step="1" value="5">
+              <span class="viz-val" id="tf-T-val">4096</span>
+            </div>
+            <div class="viz-control">
+              <label for="tf-B">Batch $B$</label>
+              <input id="tf-B" type="range" min="1" max="16" step="1" value="1">
+              <span class="viz-val" id="tf-B-val">1</span>
+            </div>
+          </div>
+          <div class="viz-stage">
+            <div id="tf-svg-host" style="margin-bottom:14px;"></div>
+            <div id="tf-detail-host"></div>
+            <div id="tf-bars-host"></div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">总存储参数 (Stored)</div>
+              <div class="viz-metric-value" id="tf-m-total">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">单 Token 激活参数</div>
+              <div class="viz-metric-value teal" id="tf-m-active">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">单次前向总 FLOPs</div>
+              <div class="viz-metric-value accent" id="tf-m-flops">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">KV Cache (BF16)</div>
+              <div class="viz-metric-value coral" id="tf-m-kv">—</div>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="moe-routing">6.3 稀疏扩展：Mixture of Experts (MoE) 的系统账本</h2>
+        <p>
+          在上面的剖析器里点一下 <strong>DeepSeek-style MoE</strong>，你会立刻看到一个颠覆性的现象：总参数量暴增到数百 B，但单 Token 激活参数和前向 FLOPs 却只有总量的极小一部分！
+          这就是 <strong>Sparse MoE（稀疏混合专家）</strong>的核心武器——把「模型知识容量（总参数 $N_{\text{total}}$）」与「单步计算成本（激活参数 $N_{\text{active}}$）」彻底解耦。
+        </p>
+        <p>
+          为什么 MoE 专门替换 <strong>FFN</strong> 而不是 Attention？因为 FFN 既占用了 $2/3$ 的参数，又完全按 Token 独立执行。
+          MoE 层把单个巨大的 FFN 换成 $E$ 个并行专家 $\{\mathrm{FFN}_1, \dots, \mathrm{FFN}_E\}$，配一个极轻量的线性路由器 $\mathbf{W}_r \in \mathbb{R}^{D \times E}$。每个 Token $\mathbf{x}$ 只挑选得分最高的 Top-$k$ 个专家执行并加权汇总（DeepSeek-V3 还额外配有 $E_{\text{shared}}=1$ 个永远激活的共享专家吸收通用语法）：
+        </p>
+        $$\mathbf{p}(\mathbf{x}) = \mathrm{softmax}(\mathbf{x}\mathbf{W}_r), \qquad \mathrm{MoE}(\mathbf{x}) = \sum_{e \in \mathrm{Top}_k(\mathbf{p}(\mathbf{x}))} g_e(\mathbf{x})\,\mathrm{FFN}_e(\mathbf{x}).$$
+
+        <div class="callout systems">
+          <div class="callout-title">🛠 警惕 MoE 的三大系统工程真相</div>
+          <ul>
+            <li><strong>真相 1：激活 37B ≠ 37B 稠密模型的显存与带宽！</strong>
+              训练和 Prefill 的 FLOPs 按 $N_{\text{active}}$ 计费，但<strong>全部 $E$ 个专家必须常驻 VRAM</strong>（显存按 $N_{\text{total}}$ 买单）。更关键的是大 Batch Decode 阶段：单个请求只读 $k$ 个专家，但一个包含 $B$ 个并发请求的批次中，每个专家被至少一个 Token 命中的概率高达 $1 - (1 - k/E)^B$；当 $B \gg E/k$ 时，几乎所有专家都要从 HBM 搬进 SRAM，内存流量瞬间逼近全量 $N_{\text{total}}$！
+            </li>
+            <li><strong>真相 2：路由坍塌（Routing Collapse）正反馈</strong>：
+              如果不加均衡约束，初始化时碰巧多拿了几个 Token 的专家会更快下降损失、获得更高路由分，最终滚雪球般吞掉 90% 的流量，其余专家彻底「饿死」浪费显存。</li>
+            <li><strong>真相 3：辅助均衡损失 vs 无损偏置控制器（Loss-Free Balancing）</strong>：
+              传统 Switch Transformer 在总损失上叠加辅助惩罚 $\mathcal{L}_{\text{aux}} = E \sum_{e=1}^{E} f_e \bar{p}_e$（$f_e$ 为实际分流占比，$\bar{p}_e$ 为平均路由概率），但这会用梯度硬掰路由方向，损伤语言建模质量。DeepSeek-V3 改用非微分的动态偏置控制器：选专家时用 $\mathrm{Top}_k(\mathbf{p}(\mathbf{x}) + \mathbf{b})$，每步结束后按过载/欠载符号微调 $b_e \leftarrow b_e + \eta_b\,\mathrm{sign}(\frac{1}{E} - f_e)$，零梯度干扰实现负载均衡！</li>
+          </ul>
+        </div>
+
+        <h2 id="mini-gpt-code">6.4 压轴实战：145 行原生 PyTorch 从零训练现代 Mini-GPT</h2>
+        <p>
+          纸上得来终觉浅。现在我们把 Part I 与 Part II 学到的所有现代组件——<strong>手写 <code>RMSNorm</code> + <code>RoPE</code> + <code>CausalSelfAttention</code> (PyTorch SDPA) + <code>SwiGLU</code> + Pre-Norm 残差总线 + Weight Tying + $1/\sqrt{2L}$ 残差初始化 + 选择性 AdamW Weight Decay（只衰减 2D 权重，绝不衰减 1D Norm 增益）+ Cosine Warmup 调度</strong>——全部浓缩进一份不到 150 行核心代码、零第三方依赖的 <code>code/ch06_mini_gpt.py</code>，在纯 CPU 上 3 秒内端到端训练并生成 C 系统代码！
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch06_mini_gpt.py · 完整现代 Mini-GPT（Llama/GPT 配方）</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.w_gate = nn.Linear(d_model, d_ff, bias=False)
+        self.w_up = nn.Linear(d_model, d_ff, bias=False)
+        self.w_down = nn.Linear(d_ff, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
+        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+
+class TransformerBlock(nn.Module):
+    """Pre-RMSNorm Decoder Block: uninterrupted residual stream."""
+
+    def __init__(self, d_model: int, n_heads: int, d_ff: int):
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.attn = CausalSelfAttention(d_model, n_heads)
+        self.norm2 = RMSNorm(d_model)
+        self.ffn = SwiGLU(d_model, d_ff)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -&gt; torch.Tensor:
+        x = x + self.attn(self.norm1(x), cos, sin)
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class MiniGPT(nn.Module):
+    def __init__(self, vocab_size: int, d_model: int = 96, n_heads: int = 4, n_layers: int = 4, max_len: int = 128):
+        super().__init__()
+        self.max_len = max_len
+        d_ff = ((int(8 * d_model / 3) + 15) // 16) * 16  # 256 when d_model=96
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, d_ff) for _ in range(n_layers)])
+        self.final_norm = RMSNorm(d_model)
+        cos, sin = precompute_rope(max_len, d_model // n_heads)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self._init_weights(n_layers)
+
+    def _init_weights(self, n_layers: int):
+        nn.init.normal_(self.tok_emb.weight, std=0.02)
+        for name, m in self.named_modules():
+            if isinstance(m, nn.Linear):
+                # 残差分支输出矩阵按 1/sqrt(2L) 缩放，稳住深层总线方差
+                std = 0.02 / math.sqrt(2 * n_layers) if name.endswith(("w_o", "w_down")) else 0.02
+                nn.init.normal_(m.weight, std=std)
+
+    def forward(self, idx: torch.Tensor) -&gt; torch.Tensor:
+        h = self.tok_emb(idx)
+        for blk in self.blocks:
+            h = blk(h, self.rope_cos, self.rope_sin)
+        # Weight Tying：复用 tok_emb.weight^T 作为输出 LM Head
+        return F.linear(self.final_norm(h), self.tok_emb.weight)</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · uv run --no-project --python 3.12 --with torch python llm-book/code/ch06_mini_gpt.py</span>
+            <pre>=== 1. Mini-GPT 参数账本 (Weight Tying 共享输入/输出 Embedding) ===
+Config: V=51, L=4, D=96, H=4 (d_h=24), d_ff=256
+  Token Emb (+ Tied LM Head):    4,896 (  1.1%)
+  Attention (4 x 4*D^2)     :  147,456 ( 32.9%)
+  SwiGLU FFN (4 x 3*D*d_ff) :  294,912 ( 65.8%)
+  RMSNorm gains             :      864 (  0.2%)
+  Total trainable params    :  448,128 (rule of thumb 12*L*D^2 = 442,368)
+
+=== 2. 端到端 CPU 训练 (160 steps, B=24, T=64) ===
+  step   1/160 | lr=0.0003 | loss=3.9783 | ppl= 53.43
+  step  20/160 | lr=0.0040 | loss=1.9614 | ppl=  7.11
+  step  50/160 | lr=0.0035 | loss=0.3517 | ppl=  1.42
+  step 100/160 | lr=0.0017 | loss=0.0908 | ppl=  1.10
+  step 160/160 | lr=0.0004 | loss=0.0651 | ppl=  1.07
+Done in 3.11s (78,947 tok/s on CPU)
+
+=== 3. 自回归补全生成 (Greedy &amp; Top-k Sampling) ===
+  [Greedy] void *alloc_page(Pool *p) { if (p-&gt;free == 0) return NULL; p-&gt;free--; return p-&gt;head++; }
+  [Greedy] void spin_lock(atomic_int *lk) { while (atomic_exchange(lk, 1)) { cpu_relax(); } }
+  [Greedy] int ring_push(Ring *r, int val) { if (r-&gt;len == r-&gt;cap) return -1; r-&gt;buf[r-&gt;tail++ % r-&gt;cap] = val; return 0; }
+  [Sample] struct Page { uint64_t pfn; uint32_t refcount; bool dirty; };</pre>
+          </div>
+        </div>
+
+        <p>
+          请停下来欣赏这份输出里的每一个数字：
+        </p>
+        <ul>
+          <li><strong>参数比例精准吻合教科书规律</strong>：Attention 占 <code>32.9%</code>、SwiGLU FFN 占 <code>65.8%</code>（恰好 1:2），总参数 <code>448,128</code> 与速算公式 $12 L D^2 = 442{,}368$ 严丝合缝！</li>
+          <li><strong>Step 1 的初始困惑度可检验 Bug</strong>：51 个字符完全均匀瞎猜的理论初始损失是 $\ln 51 \approx 3.93$（$\mathrm{PPL} = 51$），我们的模型在 Step 1 实测 <code>loss=3.9783, ppl=53.43</code>——训练系统排错第一铁律就是检查 Step 0 损失是否贴近 $\ln V$。</li>
+          <li><strong>3.11 秒纯 CPU 收敛</strong>：160 步后损失直降到 <code>0.0651</code>，给定函数签名 <code>void *alloc_page(</code> 或 <code>void spin_lock(</code>，这个完全由你亲手拼出的 44.8 万参数模型，一字不差地自回归续写出了合法的 C 内核分配器与自旋锁实现！</li>
+        </ul>
+
+        <div class="callout insight">
+          <div class="callout-title">🚀 从 Part II 迈向 Part III：真正的系统工程深水区</div>
+          <p>
+            你现在已经把现代 LLM 的<strong>数学结构与单机代码</strong>全部打穿。Llama-3 70B 与刚才跑完的 448K Mini-GPT 在模块结构上几乎一模一样，只是把 $L, D, V$ 和语料规模放大了成千上万倍。
+            一旦进入千亿参数与万卡集群的世界，真正的拦路虎不再是公式，而是<strong>硬件性能与分布式系统</strong>——GPU 显存带宽墙（Roofline 与 FlashAttention）、混合精度与激活重计算、3D 分布式并行、以及生产级 Serving。Part III 正式启程！
+          </p>
+        </div>
+
+        <h2 id="quiz-ch06">6.5 本章自测（3 题）</h2>
+        <section class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 为什么在 <code>MiniGPT</code> 训练的 AdamW 参数分组里，我们要特意把 1D 的 <code>RMSNorm.weight</code> 排除在 Weight Decay 之外？</summary>
+            <div class="quiz-answer">
+              <p>
+                <code>RMSNorm</code> 的可学习增益 $\boldsymbol{\gamma}$ 初始化为全 <code>1.0</code>，它的职责是微调每个通道的尺度。Weight Decay（$L_2$ 权重衰减）会持续把参数向 <code>0</code> 拉拽：对 2D 线性权重矩阵而言，这等价于抑制过拟合与控制奇异值；但若把 <code>RMSNorm.weight</code> 往 0 拉，则会人为压缩子层输入幅度、破坏尺度稳定，因此标准 LLM 训练配方均对 1D 参数（Norm 增益、bias）设置 <code>weight_decay = 0.0</code>。
+              </p>
+            </div>
+          </details>
+          <details class="quiz-item">
+            <summary>Q2. 为什么开启 Weight Tying 后，总存储参数减少了 $V \times D$，但在上面交互剖析器（Viz 6A）里，LM Head 的前向 FLOPs（$2BTVD$）丝毫没有减少？</summary>
+            <div class="quiz-answer">
+              <p>
+                Weight Tying 节省的是<strong>参数存储空间（VRAM 占用与通信量）</strong>——顶层投影矩阵直接指向底层 Embedding 的同一块显存地址。但在前向计算时，依然必须把最终隐藏态 $\mathbf{H} \in \mathbb{R}^{B \times T \times D}$ 与 $\mathbf{E}^\top \in \mathbb{R}^{D \times V}$ 做一次完整的稠密 GEMM 才能得到全词表 logits，所以 $2BTVD$ 次浮点运算一分都省不了。
+              </p>
+            </div>
+          </details>
+          <details class="quiz-item">
+            <summary>Q3. 一个 MoE 模型有 $E = 64$ 个专家、每 Token 激活 $k = 4$ 个。当推理服务器把并发 Decode Batch Size 从 $B = 1$ 提升到 $B = 64$ 时，每次解码步骤期望要从 HBM 读取多少比例的专家权重？</summary>
+            <div class="quiz-answer">
+              <p>
+                假设路由近似均匀，单个 Token 选中某专家的概率为 $p = k/E = 4/64 = 1/16$。在 $B$ 个独立并发 Token 中，该专家<strong>完全没被选中</strong>的概率是 $(1 - 1/16)^B$；因此被至少一个 Token 命中、必须从 HBM 读入的期望比例为：
+                $$1 - \left(1 - \frac{4}{64}\right)^{64} = 1 - \left(\frac{15}{16}\right)^{64} \approx 1 - e^{-4} \approx \mathbf{98.2\%}!$$
+                也就是说，大 Batch Decode 几乎把全量专家权重都搬了一遍，这也是 MoE 推理系统设计 Expert Parallelism 与分组 GEMM（Grouped GEMM）的根本动机。
+              </p>
+            </div>
+          </details>
+        </section>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>

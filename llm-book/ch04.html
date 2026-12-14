@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>第 4 章 · 语言建模、BPE 与 Decoding · 面向系统工程师的 LLM 原理与实践</title>
+  <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script defer src="assets/vendor/katex/katex.min.js"></script>
+  <script defer src="assets/vendor/katex/auto-render.min.js"></script>
+  <script defer src="assets/app.js"></script>
+  <script defer src="assets/viz-common.js"></script>
+  <script defer src="assets/viz-ch04.js"></script>
+</head>
+<body data-chapter="ch04">
+  <div id="reading-progress"></div>
+
+  <header class="mobile-topbar">
+    <button class="icon-btn" id="mobile-menu-btn" type="button">☰ 目录</button>
+    <span class="brand-mini">第 4 章 · 语言建模、BPE 与 Decoding</span>
+    <button class="icon-btn" data-theme-toggle type="button">☾ 深色</button>
+  </header>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="book-layout">
+    <aside class="sidebar" id="book-sidebar"></aside>
+
+    <main class="main-wrap">
+      <article class="article">
+        <header class="chapter-header">
+          <div class="chapter-kicker">Part II · Transformer 与 LLM 核心 · Chapter 04</div>
+          <h1>语言建模、BPE 与 Decoding</h1>
+          <p class="chapter-lead">
+            在 Part I 中，我们把神经网络拆解成了张量内存视图、DAG 自动求导与矩阵乘法流水线。从本章开始，我们正式踏入大语言模型（LLM）本身：
+            如何把任意字节流压缩成整数序列（<strong>Byte-Level BPE</strong>），如何用 $O(1)$ 查表把它送入向量空间（<strong>Embedding</strong>），
+            以及如何把模型输出的概率分布转回流畅文本（<strong>Autoregressive Decoding</strong>）。
+          </p>
+          <div class="meta-pills">
+            <span class="meta-pill">⏱ 预计阅读 40 分钟</span>
+            <span class="meta-pill">🔗 前置：第 3 章 Softmax 与 Cross-Entropy</span>
+            <span class="meta-pill">🐍 随书代码 <code>code/ch04_bpe_and_decoding.py</code></span>
+            <span class="meta-pill">⚡ 2 个交互实验</span>
+          </div>
+        </header>
+
+        <h2 id="lm-objective">4.1 语言建模的本质：Next-Token Prediction</h2>
+        <p>
+          如果剥去「智能」「对话」「推理」这些应用层包装，一个现代 LLM（无论是 GPT、Llama、Qwen 还是 DeepSeek）在数学接口上极度朴素：
+          给定离散词表 $\mathcal{V}$ 上的一段序列 $x_1, x_2, \dots, x_T$，它只做一件事——估计这段序列的联合概率 $P(x_1, \dots, x_T)$。
+        </p>
+        <p>
+          直接对整条序列建模是不可能的：即便词表只有 $|\mathcal{V}| = 50{,}000$，长度为 20 的序列组合数也高达 $50{,}000^{20} \approx 10^{94}$，远超宇宙原子总数。
+          概率论的<strong>链式法则（Chain Rule）</strong>无损地把联合概率拆解成一系列「看前缀、猜下一个」的条件概率连乘：
+        </p>
+        $$P(x_1, x_2, \dots, x_T) = \prod_{t=1}^{T} P(x_t \mid x_1, \dots, x_{t-1}) = \prod_{t=1}^{T} P(x_t \mid x_{\lt t}).$$
+        <p>
+          这就是 <strong>Autoregressive（自回归）语言建模</strong>，也就是常说的 <strong>Next-Token Prediction</strong>。
+          之所以几乎所有任务都能被统一到这个极简接口下，是因为条件概率本身就编码了知识与逻辑：把前缀设为 <code>"void *p = malloc(n); if (p == "</code>，模型给 <code>NULL</code> 赋予最高概率，本质上就是在完成代码补全；把前缀设为一段英文加中文翻译提示，模型续写出的高概率序列就是翻译结果。
+        </p>
+
+        <div class="callout systems">
+          <div class="callout-title">🛠 系统工程师视角：训练并行 vs 推理串行</div>
+          <p>
+            同一个数学公式，在训练与推理阶段呈现出截然相反的硬件执行形态：
+          </p>
+          <ul>
+            <li><strong>训练阶段（Teacher Forcing，高度并行）</strong>：整段真实文本 $x_1, \dots, x_T$ 已知，我们把输入设为 $x_{1:T-1}$、目标设为右移一位的 $x_{2:T}$。配合第 5 章的因果掩码，一次前向传播就能<strong>同时</strong>算出全部 $T$ 个位置的条件分布与 Cross-Entropy 损失，GPU 算力被吃满。</li>
+            <li><strong>推理阶段（Autoregressive Rollout，严格串行）</strong>：在采样出 $x_t$ 之前，你无法构造 $x_{t+1}$ 的输入。每生成一个 Token 必须完整跑一次模型前向——这正是第 11 章 KV Cache 与 Speculative Decoding 要解决的核心系统瓶颈。</li>
+          </ul>
+        </div>
+
+        <h3>损失、Perplexity 与跨分词器公平指标：Bits per Byte</h3>
+        <p>
+          训练时，我们最小化序列的平均负对数似然（即第 3 章的 Cross-Entropy Loss）：
+        </p>
+        $$\mathcal{L}_{\text{tok}} = -\frac{1}{T}\sum_{t=1}^{T} \log P_\theta(x_t \mid x_{\lt t}) \quad (\text{单位：nats/token}).$$
+        <p>
+          工程上常把 $\mathcal{L}_{\text{tok}}$ 指数化为 <strong>Perplexity（困惑度）</strong>：$\mathrm{PPL} = \exp(\mathcal{L}_{\text{tok}})$。
+          它的直觉非常清晰：如果模型在每一步都像从 $K$ 个等可能候选中瞎猜，那么每步概率是 $1/K$，$\mathcal{L}_{\text{tok}} = \ln K$，此时 $\mathrm{PPL} = K$。因此 $\mathrm{PPL} = 10$ 等价于「模型在每个位置平均在 10 个词之间犹豫」；$\mathrm{PPL} = 1$ 则意味着 100% 确定性预测。
+        </p>
+        <p>
+          但 Perplexity 有一个隐蔽的坑：<strong>不同 Tokenizer 的 Perplexity 不能直接比较</strong>。如果模型 A 按字节切分（1 个单词拆成 5 个 Token，大部分字母靠拼写规律极易猜中），模型 B 按子词切分（1 个单词 1 个 Token），A 的 per-token PPL 会虚低得多。
+          在信息论视角下，语言模型本质上是一个无损压缩器（算术编码的比特数下界等于负对数似然）。要在不同分词器之间做绝对公平的横向评测，必须折算回原始 UTF-8 字节维度的 <strong>Bits per Byte (BPB)</strong>：
+        </p>
+        $$\mathrm{BPB} = \frac{N_T \cdot \mathcal{L}_{\text{tok}}}{N_B \ln 2} \quad (\text{单位：bits/byte}),$$
+        <p>
+          其中 $N_B$ 是原始文本的 UTF-8 字节数，$N_T$ 是分词后的 Token 总数。你可以直接把它类比成 <code>zstd</code> 或 <code>gzip</code> 的压缩后比特率：原始无压缩 ASCII 文本每字节 8 bits，现代强 LLM 的 BPB 可以压到 <strong>0.5–0.8 bits/byte</strong> 以下（相当于超过 10× 的语义级无损压缩）。
+        </p>
+
+        <h2 id="bpe-tokenization">4.2 Tokenization 与 Byte-Level BPE：给文本做字典压缩</h2>
+        <p>
+          神经网络只认识定点数/浮点数张量，不认识 UTF-8 字符串。<strong>Tokenizer（分词器）</strong>负责在字符串与整数 ID 序列之间建立可逆映射。对于系统工程师而言，设计分词粒度是一道经典的<strong>空间-时间权衡题</strong>：
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>切分粒度</th>
+                <th>词表大小 $|\mathcal{V}|$</th>
+                <th>序列长度 $T$</th>
+                <th>OOV（未登录词）风险</th>
+                <th>核心工程代价</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Byte / Char 级</strong></td>
+                <td>极小（$256$ 字节）</td>
+                <td>极长（约 $4\times$ 子词）</td>
+                <td>零（任意字节流可编码）</td>
+                <td>Self-Attention 是 $O(T^2)$，长度翻 4 倍导致注意力算力暴涨 $16\times$</td>
+              </tr>
+              <tr>
+                <td><strong>Word 单词级</strong></td>
+                <td>巨大（$\gt 500\text{K}$）</td>
+                <td>最短</td>
+                <td>极高（新变量名/拼写错全变 <code>&lt;unk&gt;</code>）</td>
+                <td>Embedding 与输出 LM Head 矩阵 $V \times D$ 撑爆显存，且无法处理代码/多语言</td>
+              </tr>
+              <tr>
+                <td><strong>Byte-Level BPE</strong></td>
+                <td>折中（$32\text{K}\text{–}150\text{K}$）</td>
+                <td>短（英语约 $4$ 字节/Token）</td>
+                <td><strong>零</strong>（退化到底层 256 字节）</td>
+                <td>现代 LLM 工业标准（GPT-2/4、Llama-3、Qwen3、DeepSeek）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Byte-Level BPE 的算法本质：贪心静态字典压缩</h3>
+        <p>
+          <strong>BPE（Byte-Pair Encoding）</strong>最早诞生于 1994 年的数据压缩领域，后来被引入神经机器翻译与 GPT-2。如果你熟悉 LZ77 或字典压缩，BPE 的训练过程 10 秒钟就能看透：
+        </p>
+        <ol>
+          <li><strong>初始化基础词表</strong>：先把 0–255 这 256 个原始字节全部放进词表。任何 UTF-8 文本（中文、英文、C 代码、Emoji 甚至损坏的字节）都先编码成字节序列，彻底消灭 <code>&lt;unk&gt;</code>。</li>
+          <li><strong>迭代贪心合并</strong>：扫描当前整数序列，统计所有相邻 Token 对 $(a, b)$ 的出现频次；挑出频次最高的一对 $(a^*, b^*)$，给它分配一个新的 ID（从 256 往上递增），把序列中所有连续出现的 $(a^*, b^*)$ 替换为新 ID，并记录合并规则 <code>(a*, b*) -&gt; new_id</code>。</li>
+          <li><strong>终止条件</strong>：重复第 2 步，直到词表达到预设预算（例如 Llama-3 的 128,000 或 Qwen3 的 151,936）。</li>
+        </ol>
+        <p>
+          而在 <strong>Encode（推理编码）</strong>阶段，绝对不能「按最长前缀贪心乱匹配」，而是必须严格遵循训练时记录的<strong>合并优先级顺序</strong>：反复找到当前序列中「最早被学到（merge ID 最小）」的相邻对并合并，直到没有任何相邻对存在于 <code>merges</code> 表中。
+        </p>
+
+        <div class="callout warning">
+          <div class="callout-title">⚠ 生产级 BPE 的两个关键细节：预切分与「分词税」</div>
+          <p>
+            <strong>1. 正则预切分（Pre-tokenization）</strong>：工业分词器（如 OpenAI 的 <code>tiktoken</code>）在执行 BPE 前，会先用正则把文本按空白、单词、数字（常按 1–3 位切分以利算术）、标点拆开，禁止合并跨越标点边界，避免学出 <code>"dog."</code>、<code>"dog!"</code>、<code>"dog?"</code> 这类冗余变体。
+          </p>
+          <p>
+            <strong>2. Tokenization Premium（分词税）</strong>：由于 LLM 的训练 FLOPs、KV Cache 显存和 API 计费全部按 <strong>Token 数</strong>结算，若一个词表以英文语料为主，中文或印地语往往被迫退化成单字节或多片段拼写——同一段语义，中文消耗的 Token 数可能是英文的 $1.5\text{–}3\times$。这也是为什么近年 Qwen3、DeepSeek、Llama-3 纷纷把词表从 32K 扩大到 128K–152K：用略大的 Embedding 查表显存，换取多语言与代码的更高压缩率与更短有效序列长度。
+          </p>
+        </div>
+
+        <!-- Viz 4A: Interactive BPE Merge Simulator -->
+        <div class="viz-card" id="viz-bpe">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 4A</span>
+              <h3 class="viz-title">Byte-Level BPE 分词合并步进模拟器</h3>
+            </div>
+            <p class="viz-subtitle">编辑任意文本或选择预设，单步观察最高频相邻对（珊瑚红高亮）如何被贪心合并为新 Token ID（青色高亮）并持续压低序列长度。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn active" type="button" data-bpe-preset="0">malloc_free_malloc_buffer</button>
+              <button class="viz-btn" type="button" data-bpe-preset="1">low lower lowest newer</button>
+              <button class="viz-btn" type="button" data-bpe-preset="2">def attention(q, k, v):</button>
+            </div>
+            <div class="viz-control" style="flex:1;min-width:200px;">
+              <label for="bpe-input">文本</label>
+              <input id="bpe-input" type="text" value="malloc_free_malloc_buffer" style="flex:1;min-width:140px;font-family:var(--font-mono);">
+            </div>
+            <button class="viz-btn primary" id="bpe-step" type="button">单步合并 (Next Merge)</button>
+            <button class="viz-btn" id="bpe-auto" type="button">▶ 自动演示</button>
+            <button class="viz-btn" id="bpe-reset" type="button">重置</button>
+          </div>
+          <div class="viz-stage">
+            <div id="bpe-tokens" style="margin-bottom:16px;"></div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;padding-top:12px;border-top:1px solid var(--border);">
+              <div id="bpe-pairs"></div>
+              <div id="bpe-vocab"></div>
+            </div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">原始 UTF-8 Bytes</div>
+              <div class="viz-metric-value" id="bpe-m-bytes">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">当前 Token 数</div>
+              <div class="viz-metric-value accent" id="bpe-m-tokens">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">压缩比 (Bytes/Tok)</div>
+              <div class="viz-metric-value teal" id="bpe-m-ratio">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">合并步数 / 词表大小</div>
+              <div class="viz-metric-value coral" id="bpe-m-steps">—</div>
+            </div>
+          </div>
+        </div>
+
+        <p>
+          下面是用纯 Python 标准库写就的 55 行完整 <code>ByteLevelBPETokenizer</code>（选自 <code>code/ch04_bpe_and_decoding.py</code>）。注意它甚至可以对包含中文和 Emoji <code>🚀</code>（4 个 UTF-8 字节）的混合代码做 100% 无损编解码：
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch04_bpe_and_decoding.py · Byte-Level BPE 核心实现</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">from collections import Counter
+
+class ByteLevelBPETokenizer:
+    """Minimal byte-level BPE: base vocab = 256 raw UTF-8 bytes (zero OOV)."""
+
+    def __init__(self):
+        self.merges: dict[tuple[int, int], int] = {}
+        self.vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+
+    @staticmethod
+    def _pair_counts(ids: list[int]) -&gt; Counter:
+        return Counter(zip(ids, ids[1:]))
+
+    @staticmethod
+    def _merge_once(ids: list[int], pair: tuple[int, int], new_id: int) -&gt; list[int]:
+        out, i, n = [], 0, len(ids)
+        while i &lt; n:
+            if i + 1 &lt; n and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+                out.append(new_id)
+                i += 2
+            else:
+                out.append(ids[i])
+                i += 1
+        return out
+
+    def train(self, text: str, num_merges: int = 48):
+        ids = list(text.encode("utf-8"))
+        history = []
+        for step in range(num_merges):
+            counts = self._pair_counts(ids)
+            if not counts:
+                break
+            best_pair, freq = counts.most_common(1)[0]
+            if freq &lt; 2:
+                break
+            new_id = 256 + step
+            ids = self._merge_once(ids, best_pair, new_id)
+            self.merges[best_pair] = new_id
+            self.vocab[new_id] = self.vocab[best_pair[0]] + self.vocab[best_pair[1]]
+            history.append((new_id, self.vocab[new_id], freq))
+        return history
+
+    def encode(self, text: str) -&gt; list[int]:
+        ids = list(text.encode("utf-8"))
+        while len(ids) &gt;= 2:
+            counts = self._pair_counts(ids)
+            pair = min(counts, key=lambda p: self.merges.get(p, float("inf")))
+            if pair not in self.merges:
+                break
+            ids = self._merge_once(ids, pair, self.merges[pair])
+        return ids
+
+    def decode(self, ids: list[int]) -&gt; str:
+        return b"".join(self.vocab[i] for i in ids).decode("utf-8", errors="replace")</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · uv run --no-project --python 3.12 --with torch python llm-book/code/ch04_bpe_and_decoding.py</span>
+            <pre>=== 1. Byte-Level BPE 训练与压缩率 ===
+Base vocab: 256 bytes -&gt; Trained vocab: 292 tokens (36 merges)
+Top-8 learned merges:
+  id=256  freq=11  token='bu'
+  id=257  freq=11  token='buf'
+  id=258  freq=11  token='buff'
+  id=259  freq=11  token='buffe'
+  id=260  freq=11  token='buffer'
+  id=261  freq= 8  token='_buffer'
+  id=262  freq= 7  token='al'
+  id=263  freq= 7  token='all'
+
+Text: 'malloc_buffer(4096); free_buffer(ptr);'
+  UTF-8 bytes: 38 -&gt; BPE tokens: 12 (compression: 3.17x)
+  IDs: [278, 52, 48, 57, 54, 273, 281, 267, 112, 116, 114, 272]
+  Round-trip lossless: True
+
+Text: '系统编程：malloc_buffer 分配内存！🚀'
+  UTF-8 bytes: 48 -&gt; BPE tokens: 37 (compression: 1.30x)
+  IDs: [231, 179, 187, 231, 187, 159, 231, 188, 150, 231, 168, 139, 239, 188] ...
+  Round-trip lossless: True</pre>
+          </div>
+        </div>
+        <p>
+          留意上面实测输出中的一个绝佳对比：在高频英文 C 标识符上，仅 36 次合并就把 38 字节压到 12 个 Token（压缩率 <strong>3.17×</strong>）；而中文与未见过的 <code>🚀</code> 自动退化回原始 UTF-8 字节序列（<code>231, 179, 187</code> 正是 <code>"系"</code> 的 UTF-8 三字节），依然保证 100% 无损往返，但压缩率跌到了 1.30×——这就是我们刚讲的「分词税」的鲜活证据。
+        </p>
+
+        <h2 id="embedding-lookup">4.3 Embedding 层：$O(1)$ 数组索引查表，而非稠密矩阵乘</h2>
+        <p>
+          Tokenizer 输出的是一串离散整数 ID（如 <code>[278, 52, 48, ...]</code>）。你绝对不能直接把整数 <code>278</code> 当成浮点数喂给线性层——因为 ID <code>278</code> 并不比 ID <code>52</code>「在数值上大 5 倍」，ID 只是哈希槽位编号。
+        </p>
+        <p>
+          <strong>Embedding（词嵌入）层</strong>维护一张可学习的二维连续表 $\mathbf{E} \in \mathbb{R}^{V \times D}$，其中每一行 $\mathbf{E}[i] \in \mathbb{R}^D$ 是第 $i$ 个 Token 的语义坐标向量。
+          在数学公式里，初学者常看到把索引写成 One-Hot 向量再乘以权重矩阵 $\mathbf{e}_t = \mathrm{one\_hot}(x_t)\,\mathbf{E}$。但在系统实现上，<strong><code>nn.Embedding</code> 绝对不做矩阵乘法</strong>：
+        </p>
+        <ul>
+          <li><strong>前向（Forward）</strong>：就是 C 语言里的 <code>memcpy</code> / GPU 上的 <code>Gather</code> 索引——直接按偏移量读取 <code>E[token_id]</code>，计算量是 <strong>0 FLOPs</strong>，只有 $O(B \cdot T \cdot D)$ 字节的显存拷贝；若傻傻地做 One-Hot 矩阵乘法，则会凭空浪费 $2 B T V D$ 次浮点运算（当 $V = 128\text{K}$ 时慢出几个数量级）。</li>
+          <li><strong>反向（Backward）</strong>：同样只更新当前 batch 实际被命中的那几行（稀疏 <code>scatter_add</code>），未出现的 Token 梯度恒为 0。</li>
+        </ul>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch04_bpe_and_decoding.py · 验证 nn.Embedding == weight[ids] 且快百倍</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">vocab_size, d_model, batch_size, seq_len = 8192, 256, 8, 64
+emb = nn.Embedding(vocab_size, d_model)
+token_ids = torch.randint(0, vocab_size, (batch_size, seq_len))
+
+out_emb = emb(token_ids)                                      # O(1) Gather 查表
+out_idx = emb.weight[token_ids]                               # 直接张量行索引
+out_matmul = F.one_hot(token_ids, vocab_size).float() @ emb.weight  # 等价但极其昂贵的 GEMM</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · CPU 延迟与数值等价性验证</span>
+            <pre>=== 2. nn.Embedding = O(1) 数组索引查表（非稠密矩阵乘法） ===
+token_ids shape: (8, 64) -&gt; output shape: (8, 64, 256)
+max |emb(ids) - weight[ids]|     = 0.00e+00
+max |emb(ids) - one_hot @ W|     = 0.00e+00
+avg latency: lookup = 0.038 ms vs one_hot@W = 3.941 ms (104.6x faster)</pre>
+          </div>
+        </div>
+
+        <div class="callout insight">
+          <div class="callout-title">💡 几何直觉与 Weight Tying 伏笔</div>
+          <p>
+            经过海量语料训练后，语义或语法角色相近的 Token（例如 <code>malloc</code> 与 <code>calloc</code>，或 <code>NULL</code> 与 <code>nullptr</code>）会被梯度推向 $\mathbb{R}^D$ 空间中夹角很小的方向。
+            而在模型最顶层的输出端（LM Head），我们需要把最终隐藏向量 $\mathbf{h}_t \in \mathbb{R}^D$ 投影回 $V$ 维 logits——只需再乘以 $\mathbf{E}^\top$ 即可！输入查表与输出投影共享同一张矩阵 $\mathbf{E}$ 的技巧叫 <strong>Weight Tying（权重绑定）</strong>，我们在第 6 章的 Mini-GPT 中会亲自实现。
+          </p>
+        </div>
+
+        <h2 id="decoding-strategies">4.4 Decoding 策略：从概率分布到高质量文本</h2>
+        <p>
+          模型前向传播的终点是词表维度上的未归一化打分向量 <strong>logits</strong> $\mathbf{o} \in \mathbb{R}^{V}$。经 Softmax 后，我们拿到下一步的条件概率分布 $P(x_t \mid x_{\lt t})$。把分布转化为具体输出 Token 的算法叫做 <strong>Decoding（解码）</strong>。
+          千万别小看这最后 10 行代码：<strong>同一个训练好的权重，换一种 Decoding 策略，生成的文本质量可以从胡言乱语变成专业代码。</strong>
+        </p>
+
+        <h3>为什么 Greedy Decoding（贪心解码）会陷入复读机死循环？</h3>
+        <p>
+          最直觉的规则是每步选概率最大的词：$x_t = \arg\max_{x \in \mathcal{V}} P(x \mid x_{\lt t})$。它有两个致命弱点：
+        </p>
+        <ol>
+          <li><strong>短视（Myopia）</strong>：每一步局部最大不等于整句联合概率最大。假设第一步 $P(A)=0.5, P(B)=0.4$，但 $A$ 之后最高续写只有 $0.3$（联合 $0.15$），而 $B$ 之后有一条确定性续写 $0.9$（联合 $0.36$）。贪心算法第一步就焊死了 $A$，永远看不到 $B$ 路径。</li>
+          <li><strong>确定性吸引子循环（Neural Text Degeneration）</strong>：在开放式生成中，由于每步输出完全确定且会作为下一步输入喂回模型，一旦上下文略微触发高频短语循环，系统就会锁死在确定性状态机环路里不断复读（例如 <em>"and the system is the system is the system..."</em>）。</li>
+        </ol>
+        <p>
+          在翻译、语音识别等「正确解很窄」的任务中，工程上常用 <strong>Beam Search（束搜索）</strong>：每步保留累计对数概率最高的 $w$ 条候选前缀，并用长度归一化 $\frac{1}{T^\beta}\sum_{t}\log P(x_t \mid x_{\lt t})$（$\beta \approx 0.75$）消除偏向短句的偏差，总代价为 $O(w |\mathcal{V}| T)$。但在开放式对话与推理生成中，人类文本本身具有高熵与多样性，现代 LLM 几乎清一色采用<strong>受控随机采样（Controlled Sampling）</strong>。
+        </p>
+
+        <h3>「不可靠长尾」问题与四大采样调控旋钮</h3>
+        <p>
+          如果直接按原始 Softmax 分布做纯随机抽样（Ancestral Sampling），又会撞上另一个极端：<strong>Unreliable Tail（不可靠长尾）</strong>。
+          Softmax 对词表里全部 $100{,}000$ 个 Token 都给出严格大于 0 的概率。哪怕 99,900 个毫不相干的垃圾词每个只有 $2 \times 10^{-6}$ 的概率，加在一起也高达 <strong>20% 的总质量</strong>！只要有一步不幸抽中一个离谱 Token，这个错误就会永久写进前缀，滚雪球般带偏后续全部生成（Rollout Error Compounding）。
+        </p>
+        <p>
+          因此，实用采样器必须在「防止贪心复读」与「砍掉长尾噪声」之间精准调节，主流有四个旋钮：
+        </p>
+        <ul>
+          <li><strong>Temperature（温度缩放 $\tau \gt 0$）</strong>：在 Softmax 前把 logits 除以 $\tau$：
+            $$P_\tau(x \mid x_{\lt t}) = \frac{\exp(o_x / \tau)}{\sum_{x' \in \mathcal{V}} \exp(o_{x'} / \tau)}.$$
+            $\tau \lt 1$ 让分布变尖锐（$\tau \to 0^+$ 退化为 Greedy）；$\tau \gt 1$ 让分布变平坦、熵升高。但温度是全局缩放，压低长尾的同时也会扼杀头部合理候选的多样性。</li>
+          <li><strong>Top-$k$ 截断</strong>：按概率降序只保留前 $k$ 个候选，其余全部掩码为 $-\infty$ 后重归一化。缺点是 $k$ 写死了——当语境高度确定（比如 <code>if (p == </code> 后面几乎只该填 <code>NULL</code>/<code>nullptr</code>/<code>0</code>）时，$k=50$ 仍会放进 47 个垃圾词；当语境开放时，$k=3$ 又显得太呆板。</li>
+          <li><strong>Top-$p$（Nucleus Sampling，核采样）</strong>：按概率降序累加，只保留「累积概率首次达到 $p$（如 $0.90$）」的最小候选集合 $\mathcal{V}_p$。它能<strong>随上下文信息熵自动伸缩候选集</strong>：高确定性时自动缩到 1–3 个词，高不确定性时自动扩到几十个词！</li>
+          <li><strong>Min-$p$ 截断（前沿扩展）</strong>：保留所有概率满足 $P(x) \ge p_{\min} \cdot \max_{x'} P(x')$ 的词。在高温度下比 Top-$p$ 更稳健，不会因为头部变平而把整个长尾卷进来。</li>
+        </ul>
+
+        <!-- Viz 4B: Interactive Decoding Strategy Visualizer -->
+        <div class="viz-card" id="viz-decoding">
+          <div class="viz-header">
+            <div class="viz-title-wrap">
+              <span class="viz-badge">⚡ 交互实验 4B</span>
+              <h3 class="viz-title">Decoding 策略实验室：Temperature、Top-k 与 Top-p 动态截断</h3>
+            </div>
+            <p class="viz-subtitle">拖动滑块观察候选词重归一化概率、琥珀色累积概率线与截断阈值；切换「高确定性 vs 高不确定性」上下文，直观体会 Top-p 为何优于固定 Top-k。</p>
+          </div>
+          <div class="viz-controls">
+            <div class="viz-btn-group">
+              <button class="viz-btn active" type="button" data-dec-ctx="sharp">高确定性 (if (p == )</button>
+              <button class="viz-btn" type="button" data-dec-ctx="flat">高不确定性 (// TODO:)</button>
+            </div>
+            <div class="viz-control">
+              <label for="dec-temp">Temp $\tau$</label>
+              <input id="dec-temp" type="range" min="0" max="2.2" step="0.05" value="1.0">
+              <span class="viz-val" id="dec-temp-val">1.00</span>
+            </div>
+            <div class="viz-control">
+              <label for="dec-topk">Top-$k$</label>
+              <input id="dec-topk" type="range" min="1" max="10" step="1" value="10">
+              <span class="viz-val" id="dec-topk-val">OFF (10)</span>
+            </div>
+            <div class="viz-control">
+              <label for="dec-topp">Top-$p$</label>
+              <input id="dec-topp" type="range" min="0.2" max="1.0" step="0.05" value="0.9">
+              <span class="viz-val" id="dec-topp-val">0.90</span>
+            </div>
+            <button class="viz-btn primary" id="dec-sample-btn" type="button">🎲 采样下一个 Token</button>
+          </div>
+          <div class="viz-stage">
+            <div style="font-family:var(--font-mono);font-size:12.5px;margin-bottom:10px;padding:6px 10px;border-radius:6px;background:var(--bg-subtle);border:1px solid var(--border);color:var(--ink-secondary);">
+              Prompt: <strong id="dec-prompt-text" style="color:var(--ink);">void *p = malloc(n); if (p == </strong><span style="color:var(--coral);font-weight:700;">▌</span>
+            </div>
+            <canvas id="dec-canvas"></canvas>
+            <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:12px;font-weight:700;color:var(--ink-muted);">采样历史：</span>
+              <div id="dec-sample-tape" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+            </div>
+          </div>
+          <div class="viz-metrics">
+            <div class="viz-metric">
+              <div class="viz-metric-label">保留候选数</div>
+              <div class="viz-metric-value accent" id="dec-m-kept">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">截断后信息熵 H</div>
+              <div class="viz-metric-value teal" id="dec-m-entropy">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">Top-1 概率</div>
+              <div class="viz-metric-value" id="dec-m-top1">—</div>
+            </div>
+            <div class="viz-metric">
+              <div class="viz-metric-label">最近采样命中</div>
+              <div class="viz-metric-value coral" id="dec-m-sampled">—</div>
+            </div>
+          </div>
+        </div>
+
+        <p>
+          下面是在原生 PyTorch 中统一实现 <code>Greedy / Temperature / Top-k / Top-p</code> 的核心函数。注意 Top-$p$ 实现中非常容易写错的一行：<code>remove = (cum_probs - sorted_probs) &gt;= top_p</code>——用「不含自身的先前累积概率」判断是否超阈值，这样才能确保<strong>首次跨过 $p$ 的那个边界 Token 被保留</strong>，且即使第一名概率本身超过 $p$ 也至少保留 1 个 Token，绝不会把整行全掩码成 $-\infty$ 导致 <code>NaN</code>！
+        </p>
+
+        <div class="code-block">
+          <div class="code-header">
+            <span>code/ch04_bpe_and_decoding.py · 统一自回归采样器</span>
+            <button class="copy-btn" type="button">复制代码</button>
+          </div>
+          <pre><code class="lang-python">def sample_next_token(
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    generator: torch.Generator | None = None,
+):
+    if temperature &lt;= 0.0:
+        idx = int(torch.argmax(logits).item())
+        probs = torch.zeros_like(logits)
+        probs[idx] = 1.0
+        return idx, probs, 1
+
+    scaled = logits / temperature
+
+    if 0 &lt; top_k &lt; scaled.numel():
+        kth_val = torch.topk(scaled, top_k).values[-1]
+        scaled = scaled.masked_fill(scaled &lt; kth_val, float("-inf"))
+
+    if 0.0 &lt; top_p &lt; 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
+        sorted_probs = F.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        # 用先前累积和判断：确保首次跨过 top_p 的边界 Token 必然保留
+        remove = (cum_probs - sorted_probs) &gt;= top_p
+        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+        scaled = torch.full_like(scaled, float("-inf"))
+        scaled.scatter_(0, sorted_idx, sorted_logits)
+
+    probs = F.softmax(scaled, dim=-1)
+    kept = int((probs &gt; 0).sum().item())
+    next_id = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+    return next_id, probs, kept</code></pre>
+          <div class="code-output">
+            <span class="code-output-label">实测输出 · 7 种 Decoding 配置对比（确定性随机种子）</span>
+            <pre>=== 3. Decoding 策略对比：Greedy / Temperature / Top-k / Top-p ===
+Prompt: "void *p = malloc(n); if (p == "
+  Greedy (τ=0.0)         | kept= 1 | H=0.00 bits | top3=[NULL:1.00, nullptr:0.00, 0:0.00] | 6 draws=['NULL', 'NULL', 'NULL', 'NULL', 'NULL', 'NULL']
+  Low Temp (τ=0.5)       | kept=10 | H=0.92 bits | top3=[NULL:0.79, nullptr:0.16, 0:0.04] | 6 draws=['NULL', 'NULL', 'NULL', 'NULL', 'NULL', 'NULL']
+  Raw Softmax (τ=1.0)    | kept=10 | H=1.84 bits | top3=[NULL:0.55, nullptr:0.25, 0:0.12] | 6 draws=['NULL', 'err', 'nullptr', 'NULL', 'buf', 'nullptr']
+  High Temp (τ=1.8)      | kept=10 | H=2.62 bits | top3=[NULL:0.35, nullptr:0.23, 0:0.15] | 6 draws=['0', 'err', 'NULL', 'NULL', '0', 'void']
+  Top-k (τ=1.0, k=3)     | kept= 3 | H=1.34 bits | top3=[NULL:0.60, nullptr:0.27, 0:0.13] | 6 draws=['nullptr', 'NULL', 'NULL', 'NULL', 'nullptr', 'nullptr']
+  Top-p (τ=1.0, p=0.90)  | kept= 3 | H=1.34 bits | top3=[NULL:0.60, nullptr:0.27, 0:0.13] | 6 draws=['nullptr', 'NULL', 'nullptr', '0', 'NULL', 'nullptr']
+  Top-p (τ=1.5, p=0.85)  | kept= 4 | H=1.75 bits | top3=[NULL:0.47, nullptr:0.28, 0:0.17] | 6 draws=['NULL', 'nullptr', 'buf', 'nullptr', 'NULL', 'NULL']</pre>
+          </div>
+        </div>
+        <p>
+          从实测结果一目了然：原始 Softmax（$\tau=1.0$）和高温（$\tau=1.8$）很快就从长尾抽出了语法错误的 <code>err</code>、<code>buf</code> 甚至 <code>void</code>；而 <code>Top-p (p=0.90)</code> 干净利落地把候选锁在 <code>NULL / nullptr / 0</code> 三个合法判空值里，既避免了 Greedy 的单一死板，又杜绝了长尾幻觉。
+        </p>
+
+        <h2 id="quiz-ch04">4.5 本章自测（3 题）</h2>
+        <section class="quiz-section">
+          <details class="quiz-item">
+            <summary>Q1. 为什么在同一个验证集上，一个 Byte-level 模型的 Perplexity 是 3.2，而一个 BPE-32K 模型的 Perplexity 是 18.5，这并不代表 Byte-level 模型更好？</summary>
+            <div class="quiz-answer">
+              <p>
+                因为 Perplexity 是按「<strong>单个 Token</strong>」平均的困惑度。如果 BPE 平均把 4 个字节压成 1 个 Token，那么 BPE 每一步预测的信息量大约是 Byte 模型的 4 倍！要公平比较，必须换算为 <strong>Bits per Byte (BPB)</strong>：
+                Byte 模型的 $\mathrm{BPB} = \log_2(3.2) \approx 1.68\text{ bits/byte}$；而 BPE 模型（设 4 bytes/token）的 $\mathrm{BPB} = \log_2(18.5) / 4 \approx 4.21 / 4 = \mathbf{1.05\text{ bits/byte}}$，实际上 BPE 模型的压缩效率远胜前者。
+              </p>
+            </div>
+          </details>
+          <details class="quiz-item">
+            <summary>Q2. 为什么说 Tokenizer 一旦定型并在预训练启动后，就是整个 LLM 系统中最难低成本更改的组件？从 Embedding 与系统代价两方面解释。</summary>
+            <div class="quiz-answer">
+              <p>
+                因为整座模型的所有中间特征都在该 Tokenizer 的切分边界与 ID 映射上协同演化：<code>nn.Embedding</code> 的每一行 $\mathbf{E}[i]$ 和输出头 $\mathbf{W}_{\text{LM}}[:, i]$ 都绑定了特定 ID。修改词表会导致新旧 Token 切分偏移、历史训练语料的索引失效；即便只追加少量新词（Vocabulary Extension），也必须重新初始化并继续预训练数百亿 Token 才能让新行对齐到已有的语义子空间。此外，词表大小 $V$ 直接决定了首尾层 $V \times D$ 的显存与 LM Head 的 $2BTVD$ FLOPs，必须与语料多语言比例协同设计。
+              </p>
+            </div>
+          </details>
+          <details class="quiz-item">
+            <summary>Q3. 如果你正在实现一个生产级 LLM 推理服务器的 Top-p 采样内核，把截断条件错写成 <code>cum_probs &gt; top_p</code>（没减去当前元素 <code>sorted_probs</code>）会引发什么线上事故？</summary>
+            <div class="quiz-answer">
+              <p>
+                当模型极度自信、Top-1 Token 的概率本身就超过 <code>top_p</code>（例如代码补全中 <code>P(NULL) = 0.96</code> 而用户传了 <code>top_p = 0.90</code>）时，第 0 个元素的 <code>cum_probs</code> 就已经大于 <code>0.90</code>！此时 <code>cum_probs &gt; top_p</code> 会把<strong>全部词表（包括 Top-1 在内）统统掩码为 $-\infty$</strong>，紧接着的 <code>F.softmax</code> 计算 $\exp(-\infty - (-\infty))$ 直接炸出整行 <code>NaN</code>，导致 <code>torch.multinomial</code> 抛出 CUDA device-side assert 拖垮整个推理进程。正确的写法是用 <code>(cum_probs - sorted_probs) &gt;= top_p</code> 或显式保留第 0 位。
+              </p>
+            </div>
+          </details>
+        </section>
+
+        <nav class="chapter-footer" id="chapter-footer"></nav>
+      </article>
+    </main>
+
+    <aside class="toc-aside" id="page-toc"></aside>
+  </div>
+</body>
+</html>
